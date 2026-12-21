@@ -1,0 +1,575 @@
+"""音频处理模块：双路径获取、ffmpeg 2-pass loudnorm / 无损 m4a、标签封面与可预览重命名。"""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Literal
+
+from mutagen.id3 import APIC, ID3, TALB, TIT2, TPE1, TXXX, ID3NoHeaderError
+from mutagen.mp4 import MP4, MP4Cover
+
+from bili.api import BiliApiClient
+from bili.config import AppConfig, AudioConfig
+from bili.db import MediaDatabase
+from bili.downloader import sanitize_filename
+from bili.models import (
+    AudioTaskResult,
+    ExternalToolError,
+    MediaItem,
+    ProgressCallback,
+    ProgressEvent,
+    RenameEntry,
+    RenamePlan,
+    VideoDetail,
+)
+
+LOUDNORM_JSON_RE = re.compile(r"\{[^{}]*\"input_i\"[^{}]*\}", re.DOTALL)
+BOOK_TITLE_RE = re.compile(r"《([^《》]+)》")
+BRACKETS_RE = re.compile(r"[（(]([^（）()]+)[)）]")
+AUDIO_EXTS = {".mp3", ".m4a", ".aac", ".flac", ".opus"}
+VIDEO_EXTS = {".mp4", ".mkv", ".flv", ".webm"}
+
+
+def _emit(
+    callback: ProgressCallback | None,
+    stage: str,
+    message: str,
+    *,
+    level: Literal["info", "warning", "error", "success"] = "info",
+    current: int | None = None,
+    total: int | None = None,
+) -> None:
+    if callback:
+        callback(
+            ProgressEvent(
+                stage=stage,
+                message=message,
+                level=level,
+                current=current,
+                total=total,
+            )
+        )
+
+
+def check_ffmpeg() -> str:
+    path = shutil.which("ffmpeg")
+    if not path:
+        raise ExternalToolError("未在 PATH 中找到 ffmpeg，请先安装后再执行音频提取/转码。")
+    return path
+
+
+def parse_mp3_quality_args(mp3_quality: str) -> list[str]:
+    q = mp3_quality.strip().lower()
+    if q.startswith("vbr") and q[3:].isdigit():
+        level = int(q[3:])
+        if 0 <= level <= 9:
+            return ["-c:a", "libmp3lame", "-q:a", str(level)]
+    if q.endswith("k") and q[:-1].isdigit():
+        return ["-c:a", "libmp3lame", "-b:a", q]
+    return ["-c:a", "libmp3lame", "-q:a", "2"]
+
+
+def parse_loudnorm_json(stderr_text: str) -> dict[str, str] | None:
+    matches = LOUDNORM_JSON_RE.findall(stderr_text)
+    if not matches:
+        return None
+    try:
+        parsed = json.loads(matches[-1])
+    except ValueError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    return {str(k): str(v) for k, v in parsed.items()}
+
+
+def _is_finite_measurement(stats: dict[str, str]) -> bool:
+    for key in ("input_i", "input_tp", "input_lra", "input_thresh", "target_offset"):
+        val_str = stats.get(key)
+        if val_str is None:
+            return False
+        try:
+            if not math.isfinite(float(val_str)):
+                return False
+        except ValueError:
+            return False
+    return True
+
+
+def _run_ffmpeg(args: list[str]) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(
+            args,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        raise ExternalToolError(f"执行 ffmpeg 失败：{exc}") from exc
+
+
+def convert_audio_file(
+    src_path: Path,
+    dst_path: Path,
+    audio_cfg: AudioConfig,
+    *,
+    output_format_override: str | None = None,
+    on_progress: ProgressCallback | None = None,
+) -> Path:
+    """将源音视频文件提取/转换为目标 MP3（2-pass loudnorm）或无损 M4A。"""
+    ffmpeg = check_ffmpeg()
+    fmt = (output_format_override or audio_cfg.output_format).lower()
+    if fmt not in {"mp3", "m4a"}:
+        raise ExternalToolError(f"不支持的音频输出格式：{fmt}")
+
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dst = dst_path.with_name(f".{dst_path.name}.part.{fmt}")
+
+    try:
+        if fmt == "m4a":
+            # 原格式无损封装：零重编码，不执行 loudnorm
+            cmd = [
+                ffmpeg,
+                "-hide_banner",
+                "-y",
+                "-i",
+                str(src_path),
+                "-vn",
+                "-c:a",
+                "copy",
+                str(tmp_dst),
+            ]
+            proc = _run_ffmpeg(cmd)
+            if proc.returncode != 0:
+                raise ExternalToolError(f"ffmpeg 封装 m4a 失败：{proc.stderr.strip()[-400:]}")
+        else:
+            codec_args = parse_mp3_quality_args(audio_cfg.mp3_quality)
+            if audio_cfg.loudnorm_enabled:
+                ln_base = (
+                    f"I={audio_cfg.loudnorm_i}:"
+                    f"TP={audio_cfg.loudnorm_tp}:"
+                    f"LRA={audio_cfg.loudnorm_lra}"
+                )
+                # Pass 1：测量真实响度参数
+                pass1_cmd = [
+                    ffmpeg,
+                    "-hide_banner",
+                    "-i",
+                    str(src_path),
+                    "-vn",
+                    "-af",
+                    f"loudnorm={ln_base}:print_format=json",
+                    "-f",
+                    "null",
+                    "-",
+                ]
+                p1 = _run_ffmpeg(pass1_cmd)
+                stats = parse_loudnorm_json(p1.stderr) if p1.returncode == 0 else None
+
+                if stats and _is_finite_measurement(stats):
+                    ln_pass2 = (
+                        f"loudnorm={ln_base}:"
+                        f"measured_I={stats['input_i']}:"
+                        f"measured_TP={stats['input_tp']}:"
+                        f"measured_LRA={stats['input_lra']}:"
+                        f"measured_thresh={stats['input_thresh']}:"
+                        f"offset={stats['target_offset']}:"
+                        "linear=true"
+                    )
+                else:
+                    _emit(
+                        on_progress,
+                        "audio",
+                        f"响度测量值异常（如纯静音），回退单遍 loudnorm：{src_path.name}",
+                        level="warning",
+                    )
+                    ln_pass2 = f"loudnorm={ln_base}"
+
+                pass2_cmd = [
+                    ffmpeg,
+                    "-hide_banner",
+                    "-y",
+                    "-i",
+                    str(src_path),
+                    "-vn",
+                    "-af",
+                    ln_pass2,
+                    *codec_args,
+                    str(tmp_dst),
+                ]
+            else:
+                pass2_cmd = [
+                    ffmpeg,
+                    "-hide_banner",
+                    "-y",
+                    "-i",
+                    str(src_path),
+                    "-vn",
+                    *codec_args,
+                    str(tmp_dst),
+                ]
+            p2 = _run_ffmpeg(pass2_cmd)
+            if p2.returncode != 0:
+                raise ExternalToolError(f"ffmpeg 转换 mp3 失败：{p2.stderr.strip()[-400:]}")
+
+        tmp_dst.replace(dst_path)
+    finally:
+        if tmp_dst.exists():
+            tmp_dst.unlink(missing_ok=True)
+
+    return dst_path
+
+
+def _detect_image_mime(image_bytes: bytes) -> tuple[str, int]:
+    if image_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png", MP4Cover.FORMAT_PNG
+    return "image/jpeg", MP4Cover.FORMAT_JPEG
+
+
+def write_audio_tags(
+    audio_path: Path,
+    *,
+    title: str,
+    artist: str = "",
+    album: str = "",
+    bvid: str = "",
+    cover_bytes: bytes | None = None,
+) -> None:
+    """使用 mutagen 为 MP3（ID3v2.4）或 M4A（MP4 atoms）写入标签与封面。"""
+    ext = audio_path.suffix.lower()
+    if ext == ".mp3":
+        try:
+            tags = ID3(audio_path)
+        except ID3NoHeaderError:
+            tags = ID3()
+        if title:
+            tags.setall("TIT2", [TIT2(encoding=3, text=title)])
+        if artist:
+            tags.setall("TPE1", [TPE1(encoding=3, text=artist)])
+        if album:
+            tags.setall("TALB", [TALB(encoding=3, text=album)])
+        if bvid:
+            tags.setall("TXXX:BVID", [TXXX(encoding=3, desc="BVID", text=bvid)])
+        if cover_bytes:
+            mime, _ = _detect_image_mime(cover_bytes)
+            tags.setall(
+                "APIC",
+                [APIC(encoding=3, mime=mime, type=3, desc="Cover", data=cover_bytes)],
+            )
+        tags.save(audio_path, v2_version=4)
+    elif ext == ".m4a":
+        mp4 = MP4(audio_path)
+        if mp4.tags is None:
+            mp4.add_tags()
+        assert mp4.tags is not None
+        if title:
+            mp4.tags["\xa9nam"] = [title]
+        if artist:
+            mp4.tags["\xa9ART"] = [artist]
+        if album:
+            mp4.tags["\xa9alb"] = [album]
+        if bvid:
+            mp4.tags["----:com.bili:bvid"] = [bvid.encode("utf-8")]
+        if cover_bytes:
+            _, img_fmt = _detect_image_mime(cover_bytes)
+            mp4.tags["covr"] = [MP4Cover(cover_bytes, imageformat=img_fmt)]
+        mp4.save()
+
+
+def extract_song_name(
+    stem: str,
+    *,
+    rules: tuple[str, ...] = ("book_title", "brackets"),
+    custom_regex: str = "",
+) -> str | None:
+    """按配置规则依次尝试从文件名提取歌名。"""
+    for rule in rules:
+        if rule == "book_title":
+            match = BOOK_TITLE_RE.search(stem)
+            if match:
+                return sanitize_filename(match.group(1))
+        elif rule == "brackets":
+            matches = BRACKETS_RE.findall(stem)
+            if matches:
+                # 优先选择非纯数字/标签的括号内容
+                for candidate in matches:
+                    cleaned = candidate.strip()
+                    if cleaned:
+                        return sanitize_filename(cleaned)
+        elif rule == "regex" and custom_regex:
+            match = re.search(custom_regex, stem)
+            if match:
+                value = match.groupdict().get("name") or (
+                    match.group(1) if match.groups() else match.group(0)
+                )
+                if value and value.strip():
+                    return sanitize_filename(value)
+    return None
+
+
+class AudioService:
+    """整合音频双路径提取、标签封面写入、批量处理与可预览文件名规整。"""
+
+    def __init__(
+        self,
+        config: AppConfig,
+        db: MediaDatabase,
+        api: BiliApiClient | None = None,
+    ) -> None:
+        self.config = config
+        self.db = db
+        self.api = api
+
+    def _fetch_cover(self, cover_url: str) -> bytes | None:
+        if not self.config.audio.embed_cover or not cover_url or not self.api:
+            return None
+        try:
+            return self.api.download_bytes(cover_url)
+        except Exception:
+            return None
+
+    def _apply_tags_and_cover(
+        self, audio_path: Path, item: MediaItem | None, detail: VideoDetail | None
+    ) -> None:
+        if not (self.config.audio.embed_metadata or self.config.audio.embed_cover):
+            return
+        title = (detail.title if detail else "") or (item.title if item else audio_path.stem)
+        artist = (detail.uploader if detail else "") or (item.uploader if item else "")
+        album = (item.source_fav_name if item else "") or "Bilibili"
+        bvid = (detail.bvid if detail else "") or (item.bvid if item else "")
+        cover_url = (detail.cover_url if detail else "") or (item.cover_url if item else "")
+        cover_bytes = self._fetch_cover(cover_url)
+        write_audio_tags(
+            audio_path,
+            title=title if self.config.audio.embed_metadata else "",
+            artist=artist if self.config.audio.embed_metadata else "",
+            album=album if self.config.audio.embed_metadata else "",
+            bvid=bvid if self.config.audio.embed_metadata else "",
+            cover_bytes=cover_bytes,
+        )
+
+    def process_from_hook(
+        self,
+        bvid: str,
+        page: int,
+        downloaded_audio_path: Path | None,
+        detail: VideoDetail | None,
+        on_progress: ProgressCallback | None = None,
+    ) -> None:
+        """供 Downloader 回调：纯音频流后处理或从本地视频提取音频。"""
+        item = self.db.get_item(bvid, page)
+        fmt = self.config.audio.output_format
+        fav_sub = (
+            sanitize_filename(item.source_fav_name, max_len=80)
+            if item and item.source_fav_name
+            else ""
+        )
+        out_dir = self.config.audio_path / fav_sub if fav_sub else self.config.audio_path
+
+        if downloaded_audio_path is not None:
+            src_path = downloaded_audio_path
+            title_base = (
+                f"{item.title} - P{page} {item.part_title}".strip()
+                if item and item.part_title and page > 1
+                else (item.title if item and item.title else bvid)
+            )
+            dst_path = out_dir / f"{sanitize_filename(title_base)}.{fmt}"
+            convert_audio_file(src_path, dst_path, self.config.audio, on_progress=on_progress)
+            self._apply_tags_and_cover(dst_path, item, detail)
+            src_path.unlink(missing_ok=True)
+            rel = self.config.to_rel_path(dst_path)
+            self.db.update_audio_status(bvid, page, "downloaded", rel, fmt)
+            _emit(on_progress, "audio", f"音频处理完成：{rel}", level="success")
+            return
+
+        if item and item.video_rel_path:
+            self.extract_for_item(item, output_format=fmt, on_progress=on_progress)
+
+    def extract_for_item(
+        self,
+        item: MediaItem,
+        *,
+        output_format: str | None = None,
+        on_progress: ProgressCallback | None = None,
+    ) -> Path:
+        if not item.video_rel_path:
+            raise ExternalToolError(f"{item.bvid} (P{item.page}) 缺少本地视频路径")
+        src_path = self.config.resolve_rel_path(item.video_rel_path)
+        if not src_path.exists():
+            raise ExternalToolError(f"本地视频文件不存在：{src_path}")
+
+        fmt = (output_format or self.config.audio.output_format).lower()
+        fav_sub = (
+            sanitize_filename(item.source_fav_name, max_len=80) if item.source_fav_name else ""
+        )
+        out_dir = self.config.audio_path / fav_sub if fav_sub else self.config.audio_path
+        dst_path = out_dir / f"{src_path.stem}.{fmt}"
+
+        convert_audio_file(
+            src_path,
+            dst_path,
+            self.config.audio,
+            output_format_override=fmt,
+            on_progress=on_progress,
+        )
+        self._apply_tags_and_cover(dst_path, item, None)
+        rel = self.config.to_rel_path(dst_path)
+        self.db.update_audio_status(item.bvid, item.page, "extracted", rel, fmt)
+        _emit(on_progress, "audio", f"提取音频完成：{rel}", level="success")
+        return dst_path
+
+    def batch_extract(
+        self,
+        *,
+        target_dir: Path | None = None,
+        fav: str = "",
+        missing_only: bool = False,
+        output_format: str | None = None,
+        on_progress: ProgressCallback | None = None,
+    ) -> AudioTaskResult:
+        result = AudioTaskResult()
+        fmt = (output_format or self.config.audio.output_format).lower()
+
+        if target_dir is not None:
+            scan = target_dir.expanduser()
+            if not scan.exists():
+                raise ExternalToolError(f"指定目录不存在：{scan}")
+            videos = sorted(
+                p for p in scan.rglob("*") if p.is_file() and p.suffix.lower() in VIDEO_EXTS
+            )
+            for idx, vfile in enumerate(videos, start=1):
+                dst_path = self.config.audio_path / f"{vfile.stem}.{fmt}"
+                if dst_path.exists():
+                    result.skipped += 1
+                    _emit(
+                        on_progress,
+                        "audio",
+                        f"已存在跳过：{dst_path.name}",
+                        current=idx,
+                        total=len(videos),
+                    )
+                    continue
+                try:
+                    convert_audio_file(
+                        vfile,
+                        dst_path,
+                        self.config.audio,
+                        output_format_override=fmt,
+                        on_progress=on_progress,
+                    )
+                    if self.config.audio.embed_metadata:
+                        write_audio_tags(dst_path, title=vfile.stem)
+                    result.processed += 1
+                    result.outputs.append(str(dst_path))
+                except Exception as exc:
+                    result.failed += 1
+                    result.errors.append(f"{vfile.name}: {exc}")
+                    _emit(on_progress, "audio", f"提取失败 {vfile.name}：{exc}", level="error")
+            return result
+
+        items = self.db.query_items(fav=fav, missing_audio=missing_only or not fav)
+        candidates = [i for i in items if i.video_rel_path]
+        for _idx, item in enumerate(candidates, start=1):
+            if missing_only and item.audio_rel_path:
+                result.skipped += 1
+                continue
+            try:
+                out_path = self.extract_for_item(
+                    item, output_format=fmt, on_progress=on_progress
+                )
+                result.processed += 1
+                result.outputs.append(self.config.to_rel_path(out_path))
+            except Exception as exc:
+                result.failed += 1
+                result.errors.append(f"{item.bvid} (P{item.page}): {exc}")
+                _emit(on_progress, "audio", f"提取失败 {item.bvid}：{exc}", level="error")
+        return result
+
+    def plan_rename(
+        self,
+        *,
+        target_dir: Path | None = None,
+        rules: tuple[str, ...] | None = None,
+        custom_regex: str | None = None,
+    ) -> RenamePlan:
+        """生成音频文件名规整预览计划（检测磁盘与批内冲突，不修改文件）。"""
+        scan = (target_dir or self.config.audio_path).expanduser()
+        use_rules = rules if rules is not None else self.config.audio.rename.rules
+        use_regex = (
+            custom_regex if custom_regex is not None else self.config.audio.rename.custom_regex
+        )
+
+        plan = RenamePlan()
+        if not scan.exists():
+            return plan
+
+        files = sorted(
+            p for p in scan.rglob("*") if p.is_file() and p.suffix.lower() in AUDIO_EXTS
+        )
+        claimed_targets: set[Path] = set()
+        for fp in files:
+            old_rel = self.config.to_rel_path(fp)
+            linked = self.db.find_by_audio_rel_path(old_rel)
+            bvid = linked.bvid if linked else None
+            page = linked.page if linked else None
+
+            new_stem = extract_song_name(fp.stem, rules=use_rules, custom_regex=use_regex)
+            if not new_stem or new_stem == fp.stem:
+                plan.entries.append(
+                    RenameEntry(
+                        old_rel_path=old_rel,
+                        new_rel_path=old_rel,
+                        status="unchanged",
+                        reason="未匹配规则或名称无变化",
+                        bvid=bvid,
+                        page=page,
+                    )
+                )
+                continue
+
+            new_fp = fp.with_name(f"{new_stem}{fp.suffix}")
+            new_rel = self.config.to_rel_path(new_fp)
+            if new_fp.exists() or new_fp in claimed_targets:
+                plan.entries.append(
+                    RenameEntry(
+                        old_rel_path=old_rel,
+                        new_rel_path=new_rel,
+                        status="conflict",
+                        reason="目标文件名已存在或与其他项冲突",
+                        bvid=bvid,
+                        page=page,
+                    )
+                )
+                continue
+
+            claimed_targets.add(new_fp)
+            plan.entries.append(
+                RenameEntry(
+                    old_rel_path=old_rel,
+                    new_rel_path=new_rel,
+                    status="ok",
+                    reason="可重命名",
+                    bvid=bvid,
+                    page=page,
+                )
+            )
+        return plan
+
+    def apply_rename(self, plan: RenamePlan) -> int:
+        """执行预览计划中的无冲突项，并同步更新 SQLite 中 audio_rel_path。"""
+        renamed = 0
+        for entry in plan.entries:
+            if entry.status != "ok":
+                continue
+            old_abs = self.config.resolve_rel_path(entry.old_rel_path)
+            new_abs = self.config.resolve_rel_path(entry.new_rel_path)
+            if not old_abs.exists() or new_abs.exists():
+                continue
+            old_abs.rename(new_abs)
+            self.db.update_audio_rel_path_by_old(entry.old_rel_path, entry.new_rel_path)
+            renamed += 1
+        return renamed

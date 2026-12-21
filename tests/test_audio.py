@@ -1,0 +1,158 @@
+"""音频处理与文件名规整测试（含本机真实 ffmpeg 端到端测试）。"""
+
+from __future__ import annotations
+
+import base64
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+from mutagen.id3 import ID3
+from mutagen.mp4 import MP4
+
+from bili.audio import (
+    AudioService,
+    convert_audio_file,
+    extract_song_name,
+    parse_mp3_quality_args,
+    write_audio_tags,
+)
+from bili.config import AppConfig, AudioConfig
+from bili.db import MediaDatabase
+
+# 1x1 像素有效 PNG
+TINY_PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+)
+
+
+def _make_sample_mp4(dest: Path) -> Path:
+    ffmpeg = shutil.which("ffmpeg")
+    assert ffmpeg is not None
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.run(
+        [
+            ffmpeg,
+            "-hide_banner",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=1.5",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            str(dest),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    return dest
+
+
+def test_parse_mp3_quality_args() -> None:
+    assert parse_mp3_quality_args("vbr2") == ["-c:a", "libmp3lame", "-q:a", "2"]
+    assert parse_mp3_quality_args("192k") == ["-c:a", "libmp3lame", "-b:a", "192k"]
+
+
+def test_extract_song_name_rules() -> None:
+    assert extract_song_name("【洛天依】《星夜》Official MV") == "星夜"
+    assert extract_song_name("经典合集(P1. 后来)") == "P1. 后来"
+    assert (
+        extract_song_name(
+            "01 - 晴天 - 周杰伦",
+            rules=("regex",),
+            custom_regex=r"^\d+\s*-\s*(?P<name>[^-]+?)\s*-",
+        )
+        == "晴天"
+    )
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="需要 ffmpeg")
+def test_real_ffmpeg_2pass_loudnorm_mp3_and_lossless_m4a_with_tags(tmp_path: Path) -> None:
+    src = _make_sample_mp4(tmp_path / "sample.mp4")
+
+    # 1. MP3 + 2-pass loudnorm (-14 LUFS / TP=-1.5)
+    mp3_out = tmp_path / "out.mp3"
+    convert_audio_file(src, mp3_out, AudioConfig(output_format="mp3", mp3_quality="vbr2"))
+    assert mp3_out.exists() and mp3_out.stat().st_size > 1000
+    write_audio_tags(
+        mp3_out,
+        title="测试歌名",
+        artist="洛天依",
+        album="VC.02",
+        bvid="BV1test12345",
+        cover_bytes=TINY_PNG,
+    )
+    id3 = ID3(mp3_out)
+    assert str(id3["TIT2"]) == "测试歌名"
+    assert str(id3["TPE1"]) == "洛天依"
+    assert str(id3["TXXX:BVID"]) == "BV1test12345"
+    assert len(id3.getall("APIC")) == 1
+
+    # 2. M4A 零重编码无损封装 + 标签与封面
+    m4a_out = tmp_path / "out.m4a"
+    convert_audio_file(src, m4a_out, AudioConfig(output_format="m4a"))
+    assert m4a_out.exists() and m4a_out.stat().st_size > 500
+    write_audio_tags(
+        m4a_out,
+        title="无损测试",
+        artist="初音未来",
+        album="Ai",
+        bvid="BV1test67890",
+        cover_bytes=TINY_PNG,
+    )
+    mp4 = MP4(m4a_out)
+    assert mp4.tags is not None
+    assert mp4.tags["\xa9nam"] == ["无损测试"]
+    assert mp4.tags["\xa9ART"] == ["初音未来"]
+    assert mp4.tags["----:com.bili:bvid"] == [b"BV1test67890"]
+    assert len(mp4.tags["covr"]) == 1
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="需要 ffmpeg")
+def test_audio_service_extract_and_rename_preview_conflict_db_sync(
+    app_config: AppConfig, db: MediaDatabase
+) -> None:
+    src = _make_sample_mp4(app_config.video_path / "Ai" / "【合集】《你好》.mp4")
+    db.upsert_metadata(
+        bvid="BV1audio0001",
+        page=1,
+        title="【合集】《你好》",
+        uploader="UP主",
+        source_fav_name="Ai",
+    )
+    db.update_video_status("BV1audio0001", 1, "downloaded", app_config.to_rel_path(src))
+
+    svc = AudioService(app_config, db)
+    res = svc.batch_extract(missing_only=True, output_format="m4a")
+    assert res.processed == 1
+    item = db.get_item("BV1audio0001", 1)
+    assert item is not None
+    assert item.audio_rel_path == "audio/Ai/【合集】《你好》.m4a"
+
+    # 再放一个会冲突的文件
+    conflict_file = app_config.audio_path / "Ai" / "《再见》A.m4a"
+    conflict_file.write_bytes(b"a")
+    (app_config.audio_path / "Ai" / "再见.m4a").write_bytes(b"existing")
+
+    # 1. 预览不改盘
+    plan = svc.plan_rename(target_dir=app_config.audio_path / "Ai")
+    status_by_old = {e.old_rel_path: e.status for e in plan.entries}
+    assert status_by_old["audio/Ai/【合集】《你好》.m4a"] == "ok"
+    assert status_by_old["audio/Ai/《再见》A.m4a"] == "conflict"
+    assert (app_config.audio_path / "Ai" / "【合集】《你好》.m4a").exists()
+
+    # 2. 执行后重命名并同步更新 SQLite 相对路径
+    renamed = svc.apply_rename(plan)
+    assert renamed == 1
+    assert (app_config.audio_path / "Ai" / "你好.m4a").exists()
+    assert conflict_file.exists()  # 冲突项保持不动
+
+    updated = db.get_item("BV1audio0001", 1)
+    assert updated is not None
+    assert updated.audio_rel_path == "audio/Ai/你好.m4a"

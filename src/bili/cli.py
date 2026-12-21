@@ -12,8 +12,10 @@ from rich.table import Table
 
 from bili import __version__
 from bili.api import BiliApiClient
+from bili.audio import AudioService
 from bili.auth import AuthManager
 from bili.config import AppConfig, load_config, resolve_config_path, write_example_config
+from bili.danmaku import DanmakuService
 from bili.db import MediaDatabase
 from bili.downloader import Downloader
 from bili.migration import (
@@ -32,11 +34,15 @@ app = typer.Typer(
 )
 auth_app = typer.Typer(help="账号认证与登录态管理")
 fav_app = typer.Typer(help="收藏夹列表与增量同步")
+audio_app = typer.Typer(help="音频提取、响度均衡与文件名规整")
+danmaku_app = typer.Typer(help="当前/历史弹幕直出 ASS 字幕")
 lib_app = typer.Typer(help="本地 SQLite 索引查询、导出与忽略标记")
 migrate_app = typer.Typer(help="存量迁移与防重复下载工具")
 
 app.add_typer(auth_app, name="auth")
 app.add_typer(fav_app, name="fav")
+app.add_typer(audio_app, name="audio")
+app.add_typer(danmaku_app, name="danmaku")
 app.add_typer(lib_app, name="lib")
 app.add_typer(migrate_app, name="migrate")
 
@@ -215,6 +221,24 @@ def cmd_fav_list(ctx: typer.Context) -> None:
     console.print(table)
 
 
+def _make_downloader(
+    cfg: AppConfig, db: MediaDatabase, api: BiliApiClient
+) -> Downloader:
+    auth = AuthManager(cfg, api)
+    audio_svc = AudioService(cfg, db, api)
+    dm_svc = DanmakuService(cfg, db, api, auth)
+    return Downloader(
+        cfg,
+        db,
+        api,
+        auth,
+        post_audio_hook=audio_svc.process_from_hook,
+        post_danmaku_hook=lambda bvid, page, cb: dm_svc.fetch_current_ass(
+            bvid, page=page, on_progress=cb
+        ),
+    )
+
+
 @fav_app.command("sync")
 def cmd_fav_sync(
     ctx: typer.Context,
@@ -233,8 +257,7 @@ def cmd_fav_sync(
     cfg = _load_app_config(ctx)
     try:
         with BiliApiClient(cfg.network) as api, MediaDatabase(cfg.db_path) as db:
-            auth = AuthManager(cfg, api)
-            dl = Downloader(cfg, db, api, auth)
+            dl = _make_downloader(cfg, db, api)
             summary = dl.sync_favorite(
                 fav,
                 dry_run=dry_run,
@@ -270,8 +293,7 @@ def cmd_dl(
     cfg = _load_app_config(ctx)
     try:
         with BiliApiClient(cfg.network) as api, MediaDatabase(cfg.db_path) as db:
-            auth = AuthManager(cfg, api)
-            dl = Downloader(cfg, db, api, auth)
+            dl = _make_downloader(cfg, db, api)
             summary = dl.download_target(
                 target,
                 pages_spec=pages,
@@ -287,6 +309,128 @@ def cmd_dl(
         console.print(f"[red]下载失败：[/red]{exc}")
         raise typer.Exit(code=1) from exc
     _print_download_summary(summary)
+
+
+@audio_app.command("extract")
+def cmd_audio_extract(
+    ctx: typer.Context,
+    target_dir: Annotated[Path | None, typer.Option("--dir", help="从指定目录批量提取")] = None,
+    fav: Annotated[str, typer.Option("--fav", help="仅处理指定收藏夹记录")] = "",
+    missing: Annotated[
+        bool, typer.Option("--missing", help="自动提取库中尚未生成音频的视频")
+    ] = False,
+    output_format: Annotated[
+        Literal["mp3", "m4a"] | None,
+        typer.Option("--format", help="临时覆盖输出格式：mp3 / m4a"),
+    ] = None,
+) -> None:
+    """从本地视频提取音频（默认高质量 MP3 + 2-pass loudnorm，可选无损 m4a）。"""
+    cfg = _load_app_config(ctx)
+    try:
+        with BiliApiClient(cfg.network) as api, MediaDatabase(cfg.db_path) as db:
+            svc = AudioService(cfg, db, api)
+            result = svc.batch_extract(
+                target_dir=target_dir,
+                fav=fav,
+                missing_only=missing or (target_dir is None and not fav),
+                output_format=output_format,
+                on_progress=_print_progress,
+            )
+    except BiliError as exc:
+        console.print(f"[red]音频提取失败：[/red]{exc}")
+        raise typer.Exit(code=1) from exc
+    console.print(
+        f"[green]提取完成：[/green]成功 {result.processed}，跳过 {result.skipped}，"
+        f"失败 {result.failed}"
+    )
+
+
+@audio_app.command("rename")
+def cmd_audio_rename(
+    ctx: typer.Context,
+    target_dir: Annotated[Path | None, typer.Option("--dir", help="指定待规整音频目录")] = None,
+    rule: Annotated[
+        list[str] | None,
+        typer.Option("--rule", help="可多次指定规则：book_title / brackets / regex"),
+    ] = None,
+    custom_regex: Annotated[str, typer.Option("--regex", help="自定义正则（可用 ?P<name>）")] = "",
+    apply: Annotated[bool, typer.Option("--apply", help="确认执行重命名（默认仅预览）")] = False,
+) -> None:
+    """规整音频文件名并同步更新 SQLite 相对路径（默认仅预览）。"""
+    cfg = _load_app_config(ctx)
+    with MediaDatabase(cfg.db_path) as db:
+        svc = AudioService(cfg, db)
+        plan = svc.plan_rename(
+            target_dir=target_dir,
+            rules=tuple(rule) if rule else None,
+            custom_regex=custom_regex or None,
+        )
+        table = Table(title="音频文件名规整预览")
+        table.add_column("状态")
+        table.add_column("原路径")
+        table.add_column("新路径")
+        table.add_column("说明")
+        for entry in plan.entries:
+            table.add_row(entry.status, entry.old_rel_path, entry.new_rel_path, entry.reason)
+        console.print(table)
+        ok_count = sum(1 for e in plan.entries if e.status == "ok")
+        if apply:
+            renamed = svc.apply_rename(plan)
+            console.print(f"[green]已重命名 {renamed} 个文件，并同步更新索引。[/green]")
+        else:
+            console.print(
+                f"[yellow]预览模式未改动磁盘：[/yellow]可重命名 {ok_count} 个，确认后请加 --apply。"
+            )
+
+
+@danmaku_app.command("fetch")
+def cmd_danmaku_fetch(
+    ctx: typer.Context,
+    target: Annotated[str, typer.Argument(help="视频 BVID 或 URL")],
+    page: Annotated[int, typer.Option("--page", "-p", help="分 P 序号")] = 1,
+    mode: Annotated[
+        Literal["current", "history"],
+        typer.Option("--mode", help="弹幕模式：current / history"),
+    ] = "current",
+    date_from: Annotated[
+        str | None, typer.Option("--from", help="历史弹幕起始日期 YYYY-MM-DD")
+    ] = None,
+    date_to: Annotated[
+        str | None, typer.Option("--to", help="历史弹幕结束日期 YYYY-MM-DD")
+    ] = None,
+    output: Annotated[
+        Path | None, typer.Option("--output", "-o", help="自定义 ASS 输出路径")
+    ] = None,
+) -> None:
+    """拉取当前或历史弹幕并直接输出 ASS 字幕（零 XML 落盘）。"""
+    cfg = _load_app_config(ctx)
+    try:
+        with BiliApiClient(cfg.network) as api, MediaDatabase(cfg.db_path) as db:
+            auth = AuthManager(cfg, api)
+            svc = DanmakuService(cfg, db, api, auth)
+            if mode == "history":
+                res = svc.fetch_history_ass(
+                    target,
+                    page=page,
+                    date_from=date_from,
+                    date_to=date_to,
+                    output_ass_path=output,
+                    on_progress=_print_progress,
+                )
+            else:
+                res = svc.fetch_current_ass(
+                    target,
+                    page=page,
+                    output_ass_path=output,
+                    on_progress=_print_progress,
+                )
+    except BiliError as exc:
+        console.print(f"[red]弹幕获取失败：[/red]{exc}")
+        raise typer.Exit(code=1) from exc
+    console.print(
+        f"[green]弹幕处理完成：[/green]mode={res.mode}，条数={res.event_count}，"
+        f"输出={res.ass_rel_path}"
+    )
 
 
 @lib_app.command("ls")
