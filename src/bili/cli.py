@@ -1,10 +1,10 @@
-"""统一 CLI 入口（阶段 1：init 与 auth 子命令骨架）。"""
+"""统一 CLI 入口（阶段 2：接入 fav / dl / lib / migrate 命令）。"""
 
 from __future__ import annotations
 
 import shutil
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 import typer
 from rich.console import Console
@@ -14,7 +14,16 @@ from bili import __version__
 from bili.api import BiliApiClient
 from bili.auth import AuthManager
 from bili.config import AppConfig, load_config, resolve_config_path, write_example_config
-from bili.models import BiliError
+from bili.db import MediaDatabase
+from bili.downloader import Downloader
+from bili.migration import (
+    apply_claim_plan,
+    export_library,
+    import_downfav,
+    mark_ignored,
+    plan_claim_existing,
+)
+from bili.models import BiliError, DownloadSummary, ProgressEvent
 
 app = typer.Typer(
     name="bili",
@@ -22,7 +31,14 @@ app = typer.Typer(
     no_args_is_help=True,
 )
 auth_app = typer.Typer(help="账号认证与登录态管理")
+fav_app = typer.Typer(help="收藏夹列表与增量同步")
+lib_app = typer.Typer(help="本地 SQLite 索引查询、导出与忽略标记")
+migrate_app = typer.Typer(help="存量迁移与防重复下载工具")
+
 app.add_typer(auth_app, name="auth")
+app.add_typer(fav_app, name="fav")
+app.add_typer(lib_app, name="lib")
+app.add_typer(migrate_app, name="migrate")
 
 console = Console()
 
@@ -30,6 +46,36 @@ console = Console()
 def _load_app_config(ctx: typer.Context) -> AppConfig:
     cfg_path = ctx.obj.get("config") if isinstance(ctx.obj, dict) else None
     return load_config(cfg_path)
+
+
+def _print_progress(event: ProgressEvent) -> None:
+    color = {
+        "info": "white",
+        "warning": "yellow",
+        "error": "red",
+        "success": "green",
+    }.get(event.level, "white")
+    console.print(f"[{color}]{event.message}[/{color}]")
+
+
+def _print_download_summary(summary: DownloadSummary) -> None:
+    title = "下载计划预览（dry-run）" if summary.dry_run else "下载任务完成"
+    table = Table(title=title)
+    table.add_column("BVID", style="cyan")
+    table.add_column("P", justify="right")
+    table.add_column("动作")
+    table.add_column("标题")
+    table.add_column("说明 / 目标路径")
+    for item in summary.items:
+        detail = item.target_rel_path or item.reason
+        if item.reason and item.target_rel_path:
+            detail = f"{item.reason} | {item.target_rel_path}"
+        table.add_row(item.bvid, str(item.page), item.action, item.title[:36], detail)
+    console.print(table)
+    console.print(
+        f"汇总：下载={summary.downloaded}，跳过={summary.skipped}"
+        f"（失效={summary.invalid}），失败={summary.failed}"
+    )
 
 
 @app.callback()
@@ -63,8 +109,8 @@ def root_callback(
 @app.command("init")
 def cmd_init(
     ctx: typer.Context,
-    storage_root: str = typer.Option("./data", "--storage-root", help="默认存储根目录"),
-    force: bool = typer.Option(False, "--force", help="如配置文件已存在则覆盖"),
+    storage_root: Annotated[str, typer.Option("--storage-root", help="默认存储根目录")] = "./data",
+    force: Annotated[bool, typer.Option("--force", help="如配置文件已存在则覆盖")] = False,
 ) -> None:
     """初始化 config.toml 配置模板并检查运行环境。"""
     cfg_path = resolve_config_path(ctx.obj.get("config"))
@@ -145,6 +191,237 @@ def cmd_auth_refresh(ctx: typer.Context) -> None:
         console.print("[green]当前登录态无需刷新或已成功续期。[/green]")
     except BiliError as exc:
         console.print(f"[red]刷新失败：[/red]{exc}")
+        raise typer.Exit(code=1) from exc
+
+
+@fav_app.command("list")
+def cmd_fav_list(ctx: typer.Context) -> None:
+    """列出登录账号下的全部收藏夹。"""
+    cfg = _load_app_config(ctx)
+    try:
+        with BiliApiClient(cfg.network) as api, MediaDatabase(cfg.db_path) as db:
+            auth = AuthManager(cfg, api)
+            folders = Downloader(cfg, db, api, auth).list_favorites()
+    except BiliError as exc:
+        console.print(f"[red]获取收藏夹失败：[/red]{exc}")
+        raise typer.Exit(code=1) from exc
+
+    table = Table(title="B 站收藏夹列表")
+    table.add_column("ID", style="cyan")
+    table.add_column("名称")
+    table.add_column("视频数", justify="right")
+    for folder in folders:
+        table.add_row(folder.media_id, folder.title, str(folder.media_count))
+    console.print(table)
+
+
+@fav_app.command("sync")
+def cmd_fav_sync(
+    ctx: typer.Context,
+    fav: Annotated[str, typer.Argument(help="收藏夹名称或 ID")],
+    dry_run: Annotated[bool, typer.Option("--dry-run", help="仅预览待下载列表")] = False,
+    audio_only: Annotated[bool, typer.Option("--audio-only", help="仅下载纯音频流")] = False,
+    max_height: Annotated[
+        int | None, typer.Option("--max-height", help="单次覆盖默认最高清晰度（如 1080）")
+    ] = None,
+    danmaku: Annotated[bool, typer.Option("--danmaku", help="下载后联动拉取当前弹幕")] = False,
+    extract_audio: Annotated[
+        bool, typer.Option("--extract-audio", help="下载视频后联动提取音频")
+    ] = False,
+) -> None:
+    """增量同步指定收藏夹。"""
+    cfg = _load_app_config(ctx)
+    try:
+        with BiliApiClient(cfg.network) as api, MediaDatabase(cfg.db_path) as db:
+            auth = AuthManager(cfg, api)
+            dl = Downloader(cfg, db, api, auth)
+            summary = dl.sync_favorite(
+                fav,
+                dry_run=dry_run,
+                audio_only=audio_only,
+                max_height=max_height,
+                write_danmaku=danmaku or None,
+                extract_audio=extract_audio or None,
+                on_progress=_print_progress,
+            )
+    except BiliError as exc:
+        console.print(f"[red]同步失败：[/red]{exc}")
+        raise typer.Exit(code=1) from exc
+    _print_download_summary(summary)
+
+
+@app.command("dl")
+def cmd_dl(
+    ctx: typer.Context,
+    target: Annotated[str, typer.Argument(help="视频 BVID 或 URL")],
+    pages: Annotated[str, typer.Option("--pages", help="分 P 范围，如 1-3,5")] = "",
+    dry_run: Annotated[bool, typer.Option("--dry-run", help="仅预览待下载列表")] = False,
+    audio_only: Annotated[bool, typer.Option("--audio-only", help="仅下载纯音频流")] = False,
+    max_height: Annotated[
+        int | None, typer.Option("--max-height", help="单次覆盖默认最高清晰度（如 1080）")
+    ] = None,
+    danmaku: Annotated[bool, typer.Option("--danmaku", help="下载后联动拉取当前弹幕")] = False,
+    extract_audio: Annotated[
+        bool, typer.Option("--extract-audio", help="下载视频后联动提取音频")
+    ] = False,
+    subdir: Annotated[str, typer.Option("--subdir", help="输出子目录")] = "",
+) -> None:
+    """下载单个视频、指定分 P 或合集。"""
+    cfg = _load_app_config(ctx)
+    try:
+        with BiliApiClient(cfg.network) as api, MediaDatabase(cfg.db_path) as db:
+            auth = AuthManager(cfg, api)
+            dl = Downloader(cfg, db, api, auth)
+            summary = dl.download_target(
+                target,
+                pages_spec=pages,
+                dry_run=dry_run,
+                audio_only=audio_only,
+                max_height=max_height,
+                write_danmaku=danmaku or None,
+                extract_audio=extract_audio or None,
+                out_subdir=subdir,
+                on_progress=_print_progress,
+            )
+    except BiliError as exc:
+        console.print(f"[red]下载失败：[/red]{exc}")
+        raise typer.Exit(code=1) from exc
+    _print_download_summary(summary)
+
+
+@lib_app.command("ls")
+def cmd_lib_ls(
+    ctx: typer.Context,
+    keyword: Annotated[str, typer.Option("--keyword", "-k", help="按标题/BVID 关键词筛选")] = "",
+    uploader: Annotated[str, typer.Option("--uploader", "-u", help="按 UP 主筛选")] = "",
+    fav: Annotated[str, typer.Option("--fav", "-f", help="按收藏夹名称或 ID 筛选")] = "",
+    status: Annotated[str, typer.Option("--status", "-s", help="按状态筛选")] = "",
+    missing_audio: Annotated[
+        bool, typer.Option("--missing-audio", help="仅显示已有视频但未提取音频的记录")
+    ] = False,
+    limit: Annotated[int, typer.Option("--limit", "-n", help="最多显示条数")] = 50,
+) -> None:
+    """查询本地 SQLite 媒体索引。"""
+    cfg = _load_app_config(ctx)
+    with MediaDatabase(cfg.db_path) as db:
+        items = db.query_items(
+            keyword=keyword,
+            uploader=uploader,
+            fav=fav,
+            status=status,
+            missing_audio=missing_audio,
+            limit=limit,
+        )
+        st = db.stats()
+
+    table = Table(title=f"本地媒体索引（总计 {st['total']}，匹配 {len(items)}）")
+    table.add_column("BVID", style="cyan")
+    table.add_column("P", justify="right")
+    table.add_column("视频状态")
+    table.add_column("音频状态")
+    table.add_column("弹幕")
+    table.add_column("UP 主")
+    table.add_column("标题")
+    for item in items:
+        table.add_row(
+            item.bvid,
+            str(item.page),
+            item.video_status,
+            item.audio_status,
+            "有" if item.ass_rel_path else "-",
+            item.uploader,
+            item.title[:40],
+        )
+    console.print(table)
+
+
+@lib_app.command("export")
+def cmd_lib_export(
+    ctx: typer.Context,
+    output: Annotated[Path, typer.Argument(help="导出文本文件路径")],
+) -> None:
+    """导出纯文本已下载备份清单。"""
+    cfg = _load_app_config(ctx)
+    with MediaDatabase(cfg.db_path) as db:
+        count = export_library(db, output)
+    console.print(f"[green]已导出 {count} 条记录至：[/green]{output}")
+
+
+@lib_app.command("mark-ignored")
+def cmd_lib_mark_ignored(
+    ctx: typer.Context,
+    bvid: Annotated[str, typer.Argument(help="视频 BVID")],
+    page: Annotated[int, typer.Option("--page", "-p", help="分 P 序号")] = 1,
+    note: Annotated[str, typer.Option("--note", help="备注原因")] = "",
+) -> None:
+    """手动标记指定视频为已拥有/忽略。"""
+    cfg = _load_app_config(ctx)
+    with MediaDatabase(cfg.db_path) as db:
+        mark_ignored(db, bvid, page, note)
+    console.print(f"[green]已标记忽略：[/green]{bvid} (P{page})")
+
+
+@migrate_app.command("import-downfav")
+def cmd_migrate_import_downfav(
+    ctx: typer.Context,
+    list_path: Annotated[Path, typer.Argument(help="legacy/downfav.list 文件路径")],
+) -> None:
+    """幂等导入旧版 downfav.list 至 SQLite 基线。"""
+    cfg = _load_app_config(ctx)
+    try:
+        with MediaDatabase(cfg.db_path) as db:
+            parsed, inserted, skipped = import_downfav(db, list_path)
+    except BiliError as exc:
+        console.print(f"[red]导入失败：[/red]{exc}")
+        raise typer.Exit(code=1) from exc
+    console.print(
+        f"[green]导入完成：[/green]解析 {parsed} 条，新增 {inserted} 条，已存在跳过 {skipped} 条。"
+    )
+
+
+@migrate_app.command("claim-existing")
+def cmd_migrate_claim_existing(
+    ctx: typer.Context,
+    fav: Annotated[str, typer.Argument(help="收藏夹名称或 ID")],
+    scan_dir: Annotated[Path | None, typer.Option("--dir", help="指定存量目录路径")] = None,
+    media_type: Annotated[
+        Literal["video", "audio"], typer.Option("--type", help="认领媒体类型：video / audio")
+    ] = "video",
+    apply: Annotated[bool, typer.Option("--apply", help="确认写入 SQLite（默认仅预览）")] = False,
+) -> None:
+    """对账认领存量目录文件（默认仅预览，加 --apply 后入库）。"""
+    cfg = _load_app_config(ctx)
+    try:
+        with BiliApiClient(cfg.network) as api, MediaDatabase(cfg.db_path) as db:
+            auth = AuthManager(cfg, api)
+            dl = Downloader(cfg, db, api, auth)
+            plan = plan_claim_existing(
+                db, api, cfg, dl, fav, scan_dir=scan_dir, media_type=media_type
+            )
+            table = Table(title=f"存量对账预览：{plan.fav_name} ({plan.media_type})")
+            table.add_column("BVID", style="cyan")
+            table.add_column("匹配方式")
+            table.add_column("标题")
+            table.add_column("本地相对路径")
+            for entry in plan.entries:
+                table.add_row(
+                    entry.bvid,
+                    entry.match_type,
+                    entry.title[:32],
+                    entry.rel_path or "-",
+                )
+            console.print(table)
+            matchable = sum(1 for e in plan.entries if e.match_type in {"exact", "prefix"})
+            if apply:
+                applied = apply_claim_plan(db, plan)
+                console.print(f"[green]已认领入库 {applied} 条记录。[/green]")
+            else:
+                console.print(
+                    f"[yellow]预览模式未写入数据库：[/yellow]可认领 {matchable} 条，"
+                    "确认无误后请加 --apply 执行。"
+                )
+    except BiliError as exc:
+        console.print(f"[red]认领失败：[/red]{exc}")
         raise typer.Exit(code=1) from exc
 
 
