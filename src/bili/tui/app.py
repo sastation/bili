@@ -1,0 +1,869 @@
+"""基于 Textual 的统一 TUI 交互菜单（覆盖全部 CLI 功能，异步执行不卡顿）。"""
+
+from __future__ import annotations
+
+import shutil
+from pathlib import Path
+from typing import Literal
+
+from textual import on, work
+from textual.app import App, ComposeResult
+from textual.binding import Binding
+from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.widgets import (
+    Button,
+    Checkbox,
+    ContentSwitcher,
+    DataTable,
+    Footer,
+    Header,
+    Input,
+    Label,
+    ListItem,
+    ListView,
+    RichLog,
+    Select,
+    Static,
+)
+
+from bili.config import load_config, resolve_config_path, write_example_config
+from bili.migration import (
+    apply_claim_plan,
+    export_library,
+    import_downfav,
+    mark_ignored,
+    plan_claim_existing,
+)
+from bili.models import BiliError, ClaimPlan, ProgressEvent, RenamePlan
+from bili.tui.context import AppContext
+
+MENU_ITEMS: list[tuple[str, str]] = [
+    ("panel-auth", "1. 账号认证"),
+    ("panel-fav", "2. 收藏夹同步"),
+    ("panel-dl", "3. 单视频/合集下载"),
+    ("panel-audio", "4. 音频提取与规整"),
+    ("panel-danmaku", "5. 弹幕直出 ASS"),
+    ("panel-lib", "6. 本地索引管理"),
+    ("panel-migrate", "7. 存量迁移与防重"),
+    ("panel-config", "8. 配置与环境总览"),
+]
+
+
+class BiliApp(App[None]):
+    """Bilibili 下载与管理工具统一 TUI 菜单。"""
+
+    TITLE = "bili-manager"
+    SUB_TITLE = "Bilibili 视频下载 / 音频处理 / 弹幕直出 ASS / 本地索引"
+
+    CSS = """
+    Screen {
+        layout: vertical;
+    }
+    #status-bar {
+        height: 1;
+        background: $panel;
+        color: $text;
+        padding: 0 1;
+    }
+    #body {
+        height: 1fr;
+    }
+    #sidebar {
+        width: 26;
+        border-right: solid $primary;
+        background: $surface;
+    }
+    #workspace {
+        width: 1fr;
+        padding: 1 2;
+    }
+    .panel-title {
+        text-style: bold;
+        color: $accent;
+        margin-bottom: 1;
+    }
+    .form-row {
+        height: auto;
+        margin-bottom: 1;
+        align: left middle;
+    }
+    .form-label {
+        width: 16;
+    }
+    .form-input {
+        width: 1fr;
+    }
+    .btn-row {
+        height: auto;
+        margin-bottom: 1;
+    }
+    .btn-row Button {
+        margin-right: 1;
+    }
+    .chk-row {
+        height: auto;
+        margin-bottom: 1;
+    }
+    .chk-row Checkbox {
+        margin-right: 2;
+    }
+    DataTable {
+        height: 1fr;
+        min-height: 6;
+        margin-top: 1;
+    }
+    #log-panel {
+        height: 9;
+        border-top: solid $primary;
+        padding: 0 1;
+    }
+    #qr-view {
+        height: auto;
+        margin-top: 1;
+    }
+    """
+
+    BINDINGS = [
+        Binding("q", "quit", "退出"),
+        Binding("1", "switch_panel('panel-auth')", "认证", show=False),
+        Binding("2", "switch_panel('panel-fav')", "收藏夹", show=False),
+        Binding("3", "switch_panel('panel-dl')", "下载", show=False),
+        Binding("4", "switch_panel('panel-audio')", "音频", show=False),
+        Binding("5", "switch_panel('panel-danmaku')", "弹幕", show=False),
+        Binding("6", "switch_panel('panel-lib')", "索引", show=False),
+        Binding("7", "switch_panel('panel-migrate')", "迁移", show=False),
+        Binding("8", "switch_panel('panel-config')", "配置", show=False),
+    ]
+
+    def __init__(self, context: AppContext) -> None:
+        super().__init__()
+        self.ctx = context
+        self._last_rename_plan: RenamePlan | None = None
+        self._last_claim_plan: ClaimPlan | None = None
+
+    def compose(self) -> ComposeResult:
+        yield Header()
+        yield Static(
+            f"存储目录: {self.ctx.config.storage_root}  |  "
+            f"数据库: {self.ctx.config.db_path.name}  |  "
+            f"默认清晰度: {self.ctx.config.download.video.max_height}p  |  "
+            f"认证模式: {self.ctx.config.auth.mode}",
+            id="status-bar",
+        )
+        with Horizontal(id="body"):
+            with ListView(id="sidebar"):
+                for panel_id, label in MENU_ITEMS:
+                    yield ListItem(Label(label), id=f"nav-{panel_id}")
+            with ContentSwitcher(initial="panel-auth", id="workspace"):
+                yield self._build_auth_panel()
+                yield self._build_fav_panel()
+                yield self._build_dl_panel()
+                yield self._build_audio_panel()
+                yield self._build_danmaku_panel()
+                yield self._build_lib_panel()
+                yield self._build_migrate_panel()
+                yield self._build_config_panel()
+        yield RichLog(id="log-panel", highlight=True, markup=True)
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self._init_tables()
+        self.log_msg("info", "欢迎使用 bili-manager TUI，左侧菜单或按数字键 1-8 切换功能。")
+        self.refresh_config_summary()
+
+    def on_unmount(self) -> None:
+        self.ctx.close()
+
+    def _init_tables(self) -> None:
+        self.query_one("#fav-table", DataTable).add_columns("ID", "收藏夹名称", "视频数")
+        self.query_one("#audio-rename-table", DataTable).add_columns(
+            "状态", "原路径", "新路径", "说明"
+        )
+        self.query_one("#lib-table", DataTable).add_columns(
+            "BVID", "P", "视频状态", "音频状态", "弹幕", "UP 主", "标题"
+        )
+        self.query_one("#claim-table", DataTable).add_columns(
+            "BVID", "匹配方式", "标题", "本地相对路径"
+        )
+
+    # ---- 8 个功能面板构建 ----
+
+    def _build_auth_panel(self) -> VerticalScroll:
+        return VerticalScroll(
+            Static("账号认证与登录态管理", classes="panel-title"),
+            Horizontal(
+                Button("查看状态", id="btn-auth-status", variant="primary"),
+                Button("扫码登录", id="btn-auth-login", variant="success"),
+                Button("刷新续期", id="btn-auth-refresh"),
+                classes="btn-row",
+            ),
+            Static(
+                "点击“查看状态”检查当前登录态，或点击“扫码登录”在下方显示二维码。",
+                id="auth-summary",
+            ),
+            Static("", id="qr-view"),
+            id="panel-auth",
+        )
+
+    def _build_fav_panel(self) -> Vertical:
+        return Vertical(
+            Static("收藏夹列表与增量同步", classes="panel-title"),
+            Horizontal(
+                Label("收藏夹名/ID:", classes="form-label"),
+                Input(placeholder="例如 Ai 或 1604743267", id="fav-input", classes="form-input"),
+                classes="form-row",
+            ),
+            Horizontal(
+                Label("覆盖清晰度:", classes="form-label"),
+                Input(
+                    placeholder="留空用默认 720p，如 1080",
+                    id="fav-height",
+                    classes="form-input",
+                ),
+                classes="form-row",
+            ),
+            Horizontal(
+                Checkbox("仅预览 (dry-run)", value=True, id="fav-dry-run"),
+                Checkbox("仅下纯音频", value=False, id="fav-audio-only"),
+                Checkbox("联动弹幕 ASS", value=False, id="fav-danmaku"),
+                Checkbox("联动抽音频", value=False, id="fav-extract-audio"),
+                classes="chk-row",
+            ),
+            Horizontal(
+                Button("拉取收藏夹列表", id="btn-fav-list"),
+                Button("执行同步", id="btn-fav-sync", variant="primary"),
+                classes="btn-row",
+            ),
+            DataTable(id="fav-table"),
+            id="panel-fav",
+        )
+
+    def _build_dl_panel(self) -> VerticalScroll:
+        return VerticalScroll(
+            Static("单视频 / 多分 P / 合集下载", classes="panel-title"),
+            Horizontal(
+                Label("BVID / URL:", classes="form-label"),
+                Input(placeholder="BV 号或完整视频链接", id="dl-target", classes="form-input"),
+                classes="form-row",
+            ),
+            Horizontal(
+                Label("分 P 范围:", classes="form-label"),
+                Input(placeholder="留空全部，如 1-3,5", id="dl-pages", classes="form-input"),
+                classes="form-row",
+            ),
+            Horizontal(
+                Label("覆盖清晰度:", classes="form-label"),
+                Input(
+                    placeholder="留空用配置默认值，如 1080",
+                    id="dl-height",
+                    classes="form-input",
+                ),
+                classes="form-row",
+            ),
+            Horizontal(
+                Label("输出子目录:", classes="form-label"),
+                Input(placeholder="可选，如 合集名", id="dl-subdir", classes="form-input"),
+                classes="form-row",
+            ),
+            Horizontal(
+                Checkbox("仅预览 (dry-run)", value=True, id="dl-dry-run"),
+                Checkbox("仅下纯音频", value=False, id="dl-audio-only"),
+                Checkbox("联动弹幕 ASS", value=False, id="dl-danmaku"),
+                Checkbox("联动抽音频", value=False, id="dl-extract-audio"),
+                classes="chk-row",
+            ),
+            Horizontal(
+                Button("开始下载", id="btn-dl-run", variant="primary"),
+                classes="btn-row",
+            ),
+            id="panel-dl",
+        )
+
+    def _build_audio_panel(self) -> Vertical:
+        return Vertical(
+            Static("音频提取与文件名规整", classes="panel-title"),
+            Horizontal(
+                Label("目录(可选):", classes="form-label"),
+                Input(placeholder="留空按 SQLite 筛选", id="audio-dir", classes="form-input"),
+                classes="form-row",
+            ),
+            Horizontal(
+                Label("输出格式:", classes="form-label"),
+                Select(
+                    [
+                        ("默认配置", "default"),
+                        ("mp3 (2-pass loudnorm)", "mp3"),
+                        ("m4a (无损)", "m4a"),
+                    ],
+                    value="default",
+                    id="audio-format",
+                ),
+                classes="form-row",
+            ),
+            Horizontal(
+                Label("自定义正则:", classes="form-label"),
+                Input(
+                    placeholder="可选，支持 (?P<name>...)",
+                    id="audio-regex",
+                    classes="form-input",
+                ),
+                classes="form-row",
+            ),
+            Horizontal(
+                Button("提取缺失音频", id="btn-audio-extract", variant="primary"),
+                Button("预览重命名", id="btn-audio-rename-preview"),
+                Button("确认执行重命名", id="btn-audio-rename-apply", variant="warning"),
+                classes="btn-row",
+            ),
+            DataTable(id="audio-rename-table"),
+            id="panel-audio",
+        )
+
+    def _build_danmaku_panel(self) -> VerticalScroll:
+        return VerticalScroll(
+            Static("弹幕抓取与直出 ASS 字幕（零 XML 落盘）", classes="panel-title"),
+            Horizontal(
+                Label("BVID / URL:", classes="form-label"),
+                Input(placeholder="BV 号或视频链接", id="dm-target", classes="form-input"),
+                classes="form-row",
+            ),
+            Horizontal(
+                Label("分 P 序号:", classes="form-label"),
+                Input(value="1", id="dm-page", classes="form-input"),
+                classes="form-row",
+            ),
+            Horizontal(
+                Label("弹幕模式:", classes="form-label"),
+                Select(
+                    [("当前弹幕", "current"), ("历史弹幕（断点续抓）", "history")],
+                    value="current",
+                    id="dm-mode",
+                ),
+                classes="form-row",
+            ),
+            Horizontal(
+                Label("起始日期:", classes="form-label"),
+                Input(placeholder="历史模式 YYYY-MM-DD", id="dm-from", classes="form-input"),
+                classes="form-row",
+            ),
+            Horizontal(
+                Label("结束日期:", classes="form-label"),
+                Input(placeholder="历史模式 YYYY-MM-DD", id="dm-to", classes="form-input"),
+                classes="form-row",
+            ),
+            Horizontal(
+                Button("抓取并生成 ASS", id="btn-dm-fetch", variant="primary"),
+                classes="btn-row",
+            ),
+            id="panel-danmaku",
+        )
+
+    def _build_lib_panel(self) -> Vertical:
+        return Vertical(
+            Static("本地 SQLite 索引管理", classes="panel-title"),
+            Horizontal(
+                Label("关键词:", classes="form-label"),
+                Input(placeholder="标题或 BVID", id="lib-keyword", classes="form-input"),
+                Label("UP 主:", classes="form-label"),
+                Input(placeholder="UP 主名称", id="lib-uploader", classes="form-input"),
+                classes="form-row",
+            ),
+            Horizontal(
+                Label("收藏夹:", classes="form-label"),
+                Input(placeholder="收藏夹名或 ID", id="lib-fav", classes="form-input"),
+                Label("导出路径:", classes="form-label"),
+                Input(value="export.txt", id="lib-export-path", classes="form-input"),
+                classes="form-row",
+            ),
+            Horizontal(
+                Label("忽略 BVID:", classes="form-label"),
+                Input(
+                    placeholder="手动标记忽略的 BV 号",
+                    id="lib-ignore-bvid",
+                    classes="form-input",
+                ),
+                classes="form-row",
+            ),
+            Horizontal(
+                Button("查询索引", id="btn-lib-query", variant="primary"),
+                Button("导出清单", id="btn-lib-export"),
+                Button("标记忽略", id="btn-lib-ignore", variant="warning"),
+                classes="btn-row",
+            ),
+            DataTable(id="lib-table"),
+            id="panel-lib",
+        )
+
+    def _build_migrate_panel(self) -> Vertical:
+        return Vertical(
+            Static("存量迁移与三层防重复下载", classes="panel-title"),
+            Horizontal(
+                Label("downfav.list:", classes="form-label"),
+                Input(
+                    value="legacy/downfav.list",
+                    id="mig-downfav-path",
+                    classes="form-input",
+                ),
+                classes="form-row",
+            ),
+            Horizontal(
+                Label("认领收藏夹:", classes="form-label"),
+                Input(placeholder="收藏夹名称或 ID", id="mig-fav", classes="form-input"),
+                Label("扫描目录:", classes="form-label"),
+                Input(placeholder="留空用默认目录", id="mig-scan-dir", classes="form-input"),
+                classes="form-row",
+            ),
+            Horizontal(
+                Button("导入 downfav.list", id="btn-mig-import", variant="primary"),
+                Button("预览存量认领", id="btn-mig-claim-preview"),
+                Button("确认认领入库", id="btn-mig-claim-apply", variant="warning"),
+                classes="btn-row",
+            ),
+            DataTable(id="claim-table"),
+            id="panel-migrate",
+        )
+
+    def _build_config_panel(self) -> VerticalScroll:
+        return VerticalScroll(
+            Static("配置与运行环境总览", classes="panel-title"),
+            Horizontal(
+                Button("刷新总览", id="btn-cfg-refresh", variant="primary"),
+                Button("生成配置模板", id="btn-cfg-init"),
+                classes="btn-row",
+            ),
+            Static("", id="config-summary"),
+            id="panel-config",
+        )
+
+    # ---- 导航与日志辅助 ----
+
+    def action_switch_panel(self, panel_id: str) -> None:
+        self.query_one("#workspace", ContentSwitcher).current = panel_id
+
+    @on(ListView.Selected, "#sidebar")
+    def handle_nav_selected(self, event: ListView.Selected) -> None:
+        item_id = event.item.id or ""
+        if item_id.startswith("nav-"):
+            self.action_switch_panel(item_id.removeprefix("nav-"))
+
+    def log_msg(self, level: str, message: str) -> None:
+        color = {
+            "info": "white",
+            "warning": "yellow",
+            "error": "red",
+            "success": "green",
+        }.get(level, "white")
+        self.query_one("#log-panel", RichLog).write(f"[{color}]{message}[/{color}]")
+
+    def _emit_from_worker(self, event: ProgressEvent) -> None:
+        self.call_from_thread(self.log_msg, event.level, event.message)
+
+    def _parse_opt_int(self, raw: str) -> int | None:
+        text = raw.strip()
+        if not text:
+            return None
+        return int(text)
+
+    # ---- 按钮事件路由 ----
+
+    @on(Button.Pressed)
+    def handle_button(self, event: Button.Pressed) -> None:
+        bid = event.button.id
+        if bid == "btn-auth-status":
+            self._worker_auth_status()
+        elif bid == "btn-auth-login":
+            self._worker_auth_login()
+        elif bid == "btn-auth-refresh":
+            self._worker_auth_refresh()
+        elif bid == "btn-fav-list":
+            self._worker_fav_list()
+        elif bid == "btn-fav-sync":
+            fav = self.query_one("#fav-input", Input).value.strip()
+            height_raw = self.query_one("#fav-height", Input).value.strip()
+            dry_run = self.query_one("#fav-dry-run", Checkbox).value
+            audio_only = self.query_one("#fav-audio-only", Checkbox).value
+            dm = self.query_one("#fav-danmaku", Checkbox).value
+            ext_audio = self.query_one("#fav-extract-audio", Checkbox).value
+            if not fav:
+                self.log_msg("warning", "请先输入收藏夹名称或 ID。")
+                return
+            self._worker_fav_sync(fav, height_raw, dry_run, audio_only, dm, ext_audio)
+        elif bid == "btn-dl-run":
+            target = self.query_one("#dl-target", Input).value.strip()
+            pages = self.query_one("#dl-pages", Input).value.strip()
+            height_raw = self.query_one("#dl-height", Input).value.strip()
+            subdir = self.query_one("#dl-subdir", Input).value.strip()
+            dry_run = self.query_one("#dl-dry-run", Checkbox).value
+            audio_only = self.query_one("#dl-audio-only", Checkbox).value
+            dm = self.query_one("#dl-danmaku", Checkbox).value
+            ext_audio = self.query_one("#dl-extract-audio", Checkbox).value
+            if not target:
+                self.log_msg("warning", "请输入 BVID 或视频链接。")
+                return
+            self._worker_dl_run(
+                target, pages, height_raw, subdir, dry_run, audio_only, dm, ext_audio
+            )
+        elif bid == "btn-audio-extract":
+            dir_raw = self.query_one("#audio-dir", Input).value.strip()
+            fmt_val = str(self.query_one("#audio-format", Select).value)
+            self._worker_audio_extract(dir_raw, fmt_val)
+        elif bid == "btn-audio-rename-preview":
+            dir_raw = self.query_one("#audio-dir", Input).value.strip()
+            regex_raw = self.query_one("#audio-regex", Input).value.strip()
+            self._worker_audio_rename_preview(dir_raw, regex_raw)
+        elif bid == "btn-audio-rename-apply":
+            self._worker_audio_rename_apply()
+        elif bid == "btn-dm-fetch":
+            target = self.query_one("#dm-target", Input).value.strip()
+            page_raw = self.query_one("#dm-page", Input).value.strip() or "1"
+            mode = str(self.query_one("#dm-mode", Select).value)
+            date_from = self.query_one("#dm-from", Input).value.strip() or None
+            date_to = self.query_one("#dm-to", Input).value.strip() or None
+            if not target:
+                self.log_msg("warning", "请输入 BVID 或视频链接。")
+                return
+            self._worker_dm_fetch(target, page_raw, mode, date_from, date_to)
+        elif bid == "btn-lib-query":
+            self.run_lib_query()
+        elif bid == "btn-lib-export":
+            self.run_lib_export()
+        elif bid == "btn-lib-ignore":
+            self.run_lib_ignore()
+        elif bid == "btn-mig-import":
+            self.run_mig_import()
+        elif bid == "btn-mig-claim-preview":
+            fav = self.query_one("#mig-fav", Input).value.strip()
+            scan_raw = self.query_one("#mig-scan-dir", Input).value.strip()
+            if not fav:
+                self.log_msg("warning", "请输入要对账认领的收藏夹名称或 ID。")
+                return
+            self._worker_claim_preview(fav, scan_raw)
+        elif bid == "btn-mig-claim-apply":
+            self.run_claim_apply()
+        elif bid == "btn-cfg-refresh":
+            self.refresh_config_summary()
+        elif bid == "btn-cfg-init":
+            self.run_cfg_init()
+
+    # ---- 同步轻量操作（直接更新 UI，方便交互与测试） ----
+
+    def refresh_config_summary(self) -> None:
+        cfg = self.ctx.config
+        ffmpeg = shutil.which("ffmpeg") or "未检测到"
+        st = self.ctx.db.stats()
+        summary = "\n".join(
+            [
+                f"配置文件路径: {cfg.config_path or '（未指定，使用默认值）'}",
+                f"存储根目录: {cfg.storage_root}",
+                f"数据库路径: {cfg.db_path}",
+                f"视频默认上限: {cfg.download.video.max_height}p | "
+                f"编码优先级: {list(cfg.download.video.codec_preference)} | "
+                f"容器: {cfg.download.video.container}",
+                f"音频默认格式: {cfg.audio.output_format} | "
+                f"MP3 音质: {cfg.audio.mp3_quality} | "
+                f"loudnorm: {cfg.audio.loudnorm_i} LUFS / TP={cfg.audio.loudnorm_tp}",
+                f"弹幕样式: {cfg.danmaku.ass.font_name} {cfg.danmaku.ass.font_size}pt "
+                f"alpha={cfg.danmaku.ass.alpha}",
+                f"ffmpeg: {ffmpeg}",
+                f"索引统计: 总计 {st['total']} | 视频完成 {st['video_done']} | "
+                f"音频完成 {st['audio_done']} | 弹幕 {st['with_ass']} | "
+                f"失效 {st['invalid']} | 忽略 {st['ignored']}",
+            ]
+        )
+        self.query_one("#config-summary", Static).update(summary)
+        self.log_msg("info", "已刷新配置与环境总览。")
+
+    def run_cfg_init(self) -> None:
+        cfg_path = resolve_config_path(self.ctx.config.config_path)
+        try:
+            written = write_example_config(cfg_path, storage_root=self.ctx.config.storage_root)
+            self.log_msg("success", f"已生成配置模板：{written}")
+        except BiliError as exc:
+            self.log_msg("warning", str(exc))
+
+    def run_lib_query(self) -> None:
+        keyword = self.query_one("#lib-keyword", Input).value.strip()
+        uploader = self.query_one("#lib-uploader", Input).value.strip()
+        fav = self.query_one("#lib-fav", Input).value.strip()
+        items = self.ctx.db.query_items(keyword=keyword, uploader=uploader, fav=fav, limit=100)
+        table = self.query_one("#lib-table", DataTable)
+        table.clear()
+        for item in items:
+            table.add_row(
+                item.bvid,
+                str(item.page),
+                item.video_status,
+                item.audio_status,
+                "有" if item.ass_rel_path else "-",
+                item.uploader,
+                item.title[:40],
+            )
+        self.log_msg("info", f"索引查询完成，匹配 {len(items)} 条记录。")
+
+    def run_lib_export(self) -> None:
+        out_raw = self.query_one("#lib-export-path", Input).value.strip() or "export.txt"
+        count = export_library(self.ctx.db, Path(out_raw))
+        self.log_msg("success", f"已导出 {count} 条记录至：{out_raw}")
+
+    def run_lib_ignore(self) -> None:
+        bvid = self.query_one("#lib-ignore-bvid", Input).value.strip()
+        if not bvid:
+            self.log_msg("warning", "请先输入要忽略的 BVID。")
+            return
+        mark_ignored(self.ctx.db, bvid, 1, note="TUI 手动忽略")
+        self.log_msg("success", f"已标记忽略：{bvid}")
+        self.run_lib_query()
+
+    def run_mig_import(self) -> None:
+        path_raw = self.query_one("#mig-downfav-path", Input).value.strip()
+        try:
+            parsed, inserted, skipped = import_downfav(self.ctx.db, path_raw)
+            self.log_msg(
+                "success",
+                f"导入完成：解析 {parsed} 条，新增 {inserted} 条，已存在跳过 {skipped} 条。",
+            )
+            self.refresh_config_summary()
+        except BiliError as exc:
+            self.log_msg("error", f"导入失败：{exc}")
+
+    def run_claim_apply(self) -> None:
+        if not self._last_claim_plan:
+            self.log_msg("warning", "请先点击“预览存量认领”查看匹配结果。")
+            return
+        applied = apply_claim_plan(self.ctx.db, self._last_claim_plan)
+        self.log_msg("success", f"已认领入库 {applied} 条记录。")
+        self._last_claim_plan = None
+
+    # ---- 后台异步 Workers（耗时任务不阻塞界面） ----
+
+    @work(thread=True)
+    def _worker_auth_status(self) -> None:
+        st = self.ctx.auth.status()
+        text = (
+            f"模式：{st.mode} | 状态：{'已登录' if st.logged_in else '未登录/失效'}\n"
+            f"账号：{st.username or '-'} (UID: {st.mid or '-'}) | 会员：{st.vip_label or '-'}\n"
+            f"说明：{st.message}"
+        )
+        self.call_from_thread(self.query_one("#auth-summary", Static).update, text)
+        self.call_from_thread(self.log_msg, "info", f"认证检查：{st.message}")
+
+    @work(thread=True)
+    def _worker_auth_login(self) -> None:
+        try:
+            self.ctx.auth.login_qrcode(
+                on_qrcode=lambda url, art: (
+                    self.call_from_thread(self.query_one("#qr-view", Static).update, art),
+                    self.call_from_thread(self.log_msg, "info", f"请扫码登录：{url}"),
+                ),
+                on_status=lambda msg: self.call_from_thread(self.log_msg, "info", msg),
+            )
+            self.call_from_thread(self.log_msg, "success", "扫码登录成功！")
+        except BiliError as exc:
+            self.call_from_thread(self.log_msg, "error", f"扫码登录失败：{exc}")
+
+    @work(thread=True)
+    def _worker_auth_refresh(self) -> None:
+        try:
+            self.ctx.auth.refresh()
+            self.call_from_thread(self.log_msg, "success", "登录态检查/续期完成。")
+        except BiliError as exc:
+            self.call_from_thread(self.log_msg, "error", f"刷新失败：{exc}")
+
+    @work(thread=True)
+    def _worker_fav_list(self) -> None:
+        try:
+            folders = self.ctx.downloader.list_favorites()
+
+            def _update() -> None:
+                tbl = self.query_one("#fav-table", DataTable)
+                tbl.clear()
+                for f in folders:
+                    tbl.add_row(f.media_id, f.title, str(f.media_count))
+                self.log_msg("success", f"已拉取 {len(folders)} 个收藏夹。")
+
+            self.call_from_thread(_update)
+        except BiliError as exc:
+            self.call_from_thread(self.log_msg, "error", f"拉取收藏夹失败：{exc}")
+
+    @work(thread=True)
+    def _worker_fav_sync(
+        self,
+        fav: str,
+        height_raw: str,
+        dry_run: bool,
+        audio_only: bool,
+        dm: bool,
+        ext_audio: bool,
+    ) -> None:
+        try:
+            max_h = self._parse_opt_int(height_raw)
+            summary = self.ctx.downloader.sync_favorite(
+                fav,
+                dry_run=dry_run,
+                audio_only=audio_only,
+                max_height=max_h,
+                write_danmaku=dm or None,
+                extract_audio=ext_audio or None,
+                on_progress=self._emit_from_worker,
+            )
+            self.call_from_thread(
+                self.log_msg,
+                "success",
+                f"同步完成：下载={summary.downloaded} 跳过={summary.skipped} 失败={summary.failed}",
+            )
+        except (BiliError, ValueError) as exc:
+            self.call_from_thread(self.log_msg, "error", f"同步失败：{exc}")
+
+    @work(thread=True)
+    def _worker_dl_run(
+        self,
+        target: str,
+        pages: str,
+        height_raw: str,
+        subdir: str,
+        dry_run: bool,
+        audio_only: bool,
+        dm: bool,
+        ext_audio: bool,
+    ) -> None:
+        try:
+            max_h = self._parse_opt_int(height_raw)
+            summary = self.ctx.downloader.download_target(
+                target,
+                pages_spec=pages,
+                dry_run=dry_run,
+                audio_only=audio_only,
+                max_height=max_h,
+                write_danmaku=dm or None,
+                extract_audio=ext_audio or None,
+                out_subdir=subdir,
+                on_progress=self._emit_from_worker,
+            )
+            self.call_from_thread(
+                self.log_msg,
+                "success",
+                f"任务完成：下载={summary.downloaded} 跳过={summary.skipped} 失败={summary.failed}",
+            )
+        except (BiliError, ValueError) as exc:
+            self.call_from_thread(self.log_msg, "error", f"下载失败：{exc}")
+
+    @work(thread=True)
+    def _worker_audio_extract(self, dir_raw: str, fmt_val: str) -> None:
+        fmt = None if fmt_val == "default" else fmt_val
+        target_dir = Path(dir_raw) if dir_raw else None
+        try:
+            res = self.ctx.audio.batch_extract(
+                target_dir=target_dir,
+                missing_only=target_dir is None,
+                output_format=fmt,
+                on_progress=self._emit_from_worker,
+            )
+            self.call_from_thread(
+                self.log_msg,
+                "success",
+                f"音频提取完成：成功={res.processed} 跳过={res.skipped} 失败={res.failed}",
+            )
+        except BiliError as exc:
+            self.call_from_thread(self.log_msg, "error", f"音频提取失败：{exc}")
+
+    @work(thread=True)
+    def _worker_audio_rename_preview(self, dir_raw: str, regex_raw: str) -> None:
+        target_dir = Path(dir_raw) if dir_raw else None
+        plan = self.ctx.audio.plan_rename(
+            target_dir=target_dir,
+            custom_regex=regex_raw or None,
+        )
+        self._last_rename_plan = plan
+
+        def _update() -> None:
+            tbl = self.query_one("#audio-rename-table", DataTable)
+            tbl.clear()
+            for e in plan.entries:
+                tbl.add_row(e.status, e.old_rel_path, e.new_rel_path, e.reason)
+            ok = sum(1 for e in plan.entries if e.status == "ok")
+            self.log_msg(
+                "info",
+                f"重命名预览完成：可重命名 {ok} 项，请核对后点击“确认执行重命名”。",
+            )
+
+        self.call_from_thread(_update)
+
+    @work(thread=True)
+    def _worker_audio_rename_apply(self) -> None:
+        if not self._last_rename_plan:
+            self.call_from_thread(self.log_msg, "warning", "请先点击“预览重命名”。")
+            return
+        renamed = self.ctx.audio.apply_rename(self._last_rename_plan)
+        self._last_rename_plan = None
+        self.call_from_thread(self.log_msg, "success", f"已重命名 {renamed} 个文件并同步 SQLite。")
+
+    @work(thread=True)
+    def _worker_dm_fetch(
+        self,
+        target: str,
+        page_raw: str,
+        mode: str,
+        date_from: str | None,
+        date_to: str | None,
+    ) -> None:
+        try:
+            page_num = int(page_raw)
+            if mode == "history":
+                res = self.ctx.danmaku.fetch_history_ass(
+                    target,
+                    page=page_num,
+                    date_from=date_from,
+                    date_to=date_to,
+                    on_progress=self._emit_from_worker,
+                )
+            else:
+                res = self.ctx.danmaku.fetch_current_ass(
+                    target,
+                    page=page_num,
+                    on_progress=self._emit_from_worker,
+                )
+            self.call_from_thread(
+                self.log_msg,
+                "success",
+                f"弹幕 ASS 生成成功（{res.event_count} 条）：{res.ass_rel_path}",
+            )
+        except (BiliError, ValueError) as exc:
+            self.call_from_thread(self.log_msg, "error", f"弹幕抓取失败：{exc}")
+
+    @work(thread=True)
+    def _worker_claim_preview(self, fav: str, scan_raw: str) -> None:
+        try:
+            media_type: Literal["video", "audio"] = "video"
+            plan = plan_claim_existing(
+                self.ctx.db,
+                self.ctx.api,
+                self.ctx.config,
+                self.ctx.downloader,
+                fav,
+                scan_dir=scan_raw or None,
+                media_type=media_type,
+            )
+            self._last_claim_plan = plan
+
+            def _update() -> None:
+                tbl = self.query_one("#claim-table", DataTable)
+                tbl.clear()
+                for entry in plan.entries:
+                    tbl.add_row(
+                        entry.bvid, entry.match_type, entry.title[:32], entry.rel_path or "-"
+                    )
+                ok = sum(1 for e in plan.entries if e.match_type in {"exact", "prefix"})
+                self.log_msg(
+                    "info",
+                    f"存量对账预览完成：可认领 {ok} 条，确认后点击“确认认领入库”。",
+                )
+
+            self.call_from_thread(_update)
+        except BiliError as exc:
+            self.call_from_thread(self.log_msg, "error", f"对账预览失败：{exc}")
+
+
+def launch_tui(config_path: Path | None = None) -> None:
+    cfg = load_config(config_path)
+    ctx = AppContext.create(cfg)
+    BiliApp(ctx).run()

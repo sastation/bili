@@ -30,7 +30,6 @@ from bili.models import BiliError, DownloadSummary, ProgressEvent
 app = typer.Typer(
     name="bili",
     help="Bilibili 视频内容下载、音频处理、弹幕直出 ASS 与本地索引管理工具",
-    no_args_is_help=True,
 )
 auth_app = typer.Typer(help="账号认证与登录态管理")
 fav_app = typer.Typer(help="收藏夹列表与增量同步")
@@ -84,7 +83,7 @@ def _print_download_summary(summary: DownloadSummary) -> None:
     )
 
 
-@app.callback()
+@app.callback(invoke_without_command=True)
 def root_callback(
     ctx: typer.Context,
     config: Annotated[
@@ -110,6 +109,10 @@ def root_callback(
         raise typer.Exit()
     ctx.ensure_object(dict)
     ctx.obj["config"] = config
+    if ctx.invoked_subcommand is None:
+        from bili.tui import launch_tui
+
+        launch_tui(config)
 
 
 @app.command("init")
@@ -567,6 +570,15 @@ def cmd_migrate_claim_existing(
     except BiliError as exc:
         console.print(f"[red]认领失败：[/red]{exc}")
         raise typer.Exit(code=1) from exc
+
+
+@app.command("tui")
+def cmd_tui(ctx: typer.Context) -> None:
+    """启动统一 Textual 终端交互菜单。"""
+    from bili.tui import launch_tui
+
+    cfg_path = ctx.obj.get("config") if isinstance(ctx.obj, dict) else None
+    launch_tui(cfg_path)
 
 
 def main() -> None:
