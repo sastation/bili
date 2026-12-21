@@ -1,0 +1,43 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "bili-manager"
+version = "0.1.0"
+description = "Bilibili 视频内容下载、音频处理、弹幕直出 ASS 与本地索引管理工具"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "httpx>=0.27",
+    "mutagen>=1.47",
+    "qrcode>=7.4",
+    "rich>=13.7",
+    "textual>=1.0",
+    "typer>=0.12",
+    "yt-dlp>=2024.10",
+]
+
+[project.scripts]
+bili = "bili.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/bili"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+extend-exclude = ["legacy"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
