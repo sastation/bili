@@ -1,26 +1,28 @@
 # Bilibili 视频内容下载与管理工具 (`bili`)
 
-重构后的统一工具，基于 `uv` + `Python 3.12`、`yt-dlp`、`ffmpeg`、`SQLite` 与 `textual`，覆盖**收藏夹/单视频/合集下载、音频提取与响度均衡、弹幕直出 ASS 字幕、终端扫码登录与统一 TUI 交互菜单**。
+重构后的统一工具，基于 `uv` + `Python 3.12`、`yt-dlp`、`ffmpeg`、`SQLite` 与 `textual`，覆盖**收藏夹 / 单视频 / 多分 P / 合集下载、音频提取与响度均衡、弹幕直出 ASS 字幕、终端扫码登录与统一 TUI 交互菜单**。
 
 - 需求文档：[`docs/requirements.md`](docs/requirements.md)
 - 架构设计：[`docs/design.md`](docs/design.md)
+- 配置模板：[`config.example.toml`](config.example.toml)
 - 旧版归档：[`legacy/`](legacy/)（Git 标签 `archive-v1`）
 
 ---
 
-## 环境要求
+## 环境要求与安装
 
 - **`uv`** + **`Python 3.12`**
 - **`ffmpeg`**（用于音频提取、2-pass `loudnorm` 响度均衡与音视频封装）
 
-## 安装与初始化
-
 ```bash
+# 安装运行与开发依赖（生成/使用 .venv）
 uv sync --python 3.12
+
+# 初始化配置文件并检测 ffmpeg
 uv run bili init --storage-root /mnt/ssd/pan/bilibili
 ```
 
-如需升级 `yt-dlp` 以适配 B 站接口变动：
+如需跟随 B 站接口变动升级 `yt-dlp`：
 
 ```bash
 uv lock --upgrade-package yt-dlp && uv sync
@@ -28,77 +30,244 @@ uv lock --upgrade-package yt-dlp && uv sync
 
 ---
 
-## 快速上手
+## 配置文件与凭证位置
 
-### 方式一：TUI 交互菜单（推荐，SSH 友好）
+### 1. `config.toml` 默认路径与查找优先级
 
-直接运行无参数 `bili` 或显式 `bili tui` 进入菜单（方向键 / 鼠标 / 数字键 `1`–`8` 切换功能，`q` 退出）：
+`uv run bili init` **默认不会在项目根目录生成文件**，而是写入用户配置目录：
+
+- **默认位置**：`~/.config/bili/config.toml`
+
+如需查看或编辑配置：
+
+```bash
+cat ~/.config/bili/config.toml
+# 或在 TUI 菜单中按数字键 8 打开「配置与环境总览」查看当前生效路径与参数
+```
+
+配置文件查找优先级（从高到低）：
+
+| 优先级 | 来源 | 示例 |
+| :---: | :--- | :--- |
+| 1 | CLI 全局选项 `--config` / `-c` | `uv run bili -c ./config.toml fav list` |
+| 2 | 环境变量 `BILI_CONFIG` | `export BILI_CONFIG=./config.toml` |
+| 3 | XDG 配置目录 | `$XDG_CONFIG_HOME/bili/config.toml` |
+| 4 | 默认用户配置目录 | `~/.config/bili/config.toml` |
+| 5 | 内置默认值 | 配置文件不存在时自动回退（存储根目录默认为 `./data`） |
+
+> 如希望把配置文件直接放在当前项目目录（[`.gitignore`](.gitignore) 已默认忽略 `config.toml`，不会误提交）：
+>
+> ```bash
+> uv run bili -c ./config.toml init --storage-root /mnt/ssd/pan/bilibili
+> ```
+>
+> 若目标文件已存在并需要重新生成模板，加上 `--force`。
+
+### 2. 登录凭证位置与认证模式
+
+- **扫码凭证文件**（默认 `auth.mode = "qr"`）：
+  - `~/.config/bili/credentials.json`（含 `refresh_token` 等）
+  - `~/.config/bili/cookies.txt`（自动派生的 Netscape 格式，供 `yt-dlp` 共用）
+  - 两个文件均自动设为 **`0600`** 权限（仅当前用户可读写），且均被 `.gitignore` 忽略。
+- **自定义凭证位置**：在 `config.toml` 的 `[auth]` 中设置 `credentials_file`。
+- **兜底认证模式**（通过 `auth.mode` 切换）：
+  - `qr`（推荐）：终端二维码扫码登录，无桌面 / SSH 远端机友好；
+  - `browser`：`yt-dlp` 直接读取本机浏览器 Cookie（`auth.browser`，默认 `firefox`）；若需调用收藏夹列表或历史弹幕 API，建议改用 `qr` 或 `cookie_file`；
+  - `cookie_file`：手工指定 Netscape 格式 `cookie.txt`（`auth.cookie_file`）。
+
+---
+
+## 存储布局与核心配置说明
+
+### 推荐目录结构（随盘单文件 SQLite + 相对路径）
+
+```text
+<storage_root>/          # 由 config.toml 中 [storage].root 指定，兼容外部挂载盘
+├── bili.db              # 单文件 SQLite 索引（内部仅存相对路径）
+├── video/               # 下载的视频与同名 .ass 字幕（无 .xml 残留）
+│   └── <收藏夹>/
+│       ├── 单P视频.mp4
+│       └── <多分P视频名>/    # 总分 P 数 > multipart_subdir_above 时自动建子目录
+│           ├── 分P名1.mp4
+│           └── 分P名1.ass
+└── audio/               # 提取或直下的音频（MP3 或无损 M4A，自动镜像视频子目录）
+```
+
+> 同一 `(bvid, page)` 的视频状态与音频状态在 `bili.db` 中正交独立记录，支持“只下音频”、“有视频抽音频”、“先下音频再补视频”互不拦截。
+
+### 关键配置项速查（完整示例见 [`config.example.toml`](config.example.toml)）
+
+| 配置项 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `download.multipart_subdir_above` | `2` | 总分 P 数**大于**此值时（默认 3P 及以上），按 `<基础目录>/<视频名>/<纯分P名>.<ext>` 建子目录；空分 P 名回退 `P{n}`，同视频重名分 P 自动追加 ` (P{n})` 防覆盖；2P 及以下保持平铺。设为 `1` 可对 2P 生效 |
+| `download.skip_existing_filename` | `true` | 目标路径已存在同名文件时默认跳过并告警 |
+| `download.write_danmaku` | `false` | 下载视频时是否默认联动拉取当前弹幕并直出 `.ass` |
+| `download.extract_audio_after_video` | `false` | 下载视频后是否默认联动提取音频 |
+| `download.video.max_height` | `720` | 默认最高清晰度上限（自动向下回退），可通过 `--max-height` 单次覆盖 |
+| `download.video.max_fps` | `60` | 最高帧率上限 |
+| `download.video.max_bitrate_kbps` | `0` | 视频码率上限（kbps），`0` 表示不限 |
+| `download.video.codec_preference` | `["hevc", "avc", "av1"]` | 编码优先级（电脑播放首选 HEVC，不可用自动回退） |
+| `download.video.prefer_higher_bitrate` | `true` | 同档位同编码下是否优先高码率 |
+| `download.video.container` | `"mp4"` | 输出封装容器（`mp4` / `mkv`） |
+| `download.video.format_override` | `""` | 高级兜底：非空时直接透传 `yt-dlp` 原生格式表达式 |
+| `audio.output_format` | `"mp3"` | 默认高质量 MP3（做响度均衡）；设为 `"m4a"` 时零重编码无损封装 |
+| `audio.mp3_quality` | `"vbr2"` | MP3 音质：`vbr0`–`vbr9` 或固定码率如 `"192k"` / `"320k"` |
+| `audio.loudnorm_enabled` | `true` | 仅在转码（`mp3`）时启用两遍线性 `loudnorm` 响度均衡 |
+| `audio.loudnorm_i` / `loudnorm_tp` / `loudnorm_lra` | `-14.0` / `-1.5` / `11.0` | 目标响度（LUFS）、真峰值上限（dBTP）与响度范围（LU） |
+| `audio.embed_cover` / `embed_metadata` | `true` / `true` | MP3 与 M4A 均自动内嵌封面及标题 / UP 主 / 来源 / BVID 标签 |
+| `audio.rename.rules` / `custom_regex` | `["book_title", "brackets"]` / `""` | 文件名规整规则顺序：`book_title`（`《》`）、`brackets`（`()` / `（）`）、`regex`（`(?P<name>...)`） |
+| `danmaku.history_rate_limit_sec` | `1.5` | 历史弹幕单日请求最小间隔（秒），支持中断后断点续抓 |
+| `danmaku.ass.*` | `1920x1080`、`48pt`、`alpha=0.8` | 内存直出 ASS 字体、字号、透明度、时长与显示区域比例 |
+
+---
+
+## TUI 交互菜单（推荐，SSH 友好）
+
+无参数运行 `bili` 或显式运行 `bili tui` 进入基于 `textual` 的交互界面（可配合 `-c <path>` 指定配置文件）：
 
 ```bash
 uv run bili
 # 或
 uv run bili tui
+uv run bili -c ./config.toml tui
 ```
 
-### 方式二：CLI 子命令（适合脚本与定时任务）
+- **操作方式**：方向键、鼠标点击，或按数字键 **`1`–`8`** 快速切换功能，按 **`q`** 退出。
+- **异步不卡顿**：下载、音频转码、弹幕抓取等耗时任务均在后台线程执行，底部实时日志栏持续滚动输出进度。
+- **左侧 8 项菜单**：
+  1. **账号认证**：查看登录态与大会员、终端二维码扫码登录、手动刷新续期
+  2. **收藏夹同步**：拉取收藏夹列表、勾选 `dry-run` / 纯音频 / 联动弹幕与抽音频 / 手动清晰度并执行同步
+  3. **单视频/合集下载**：填写 BVID 或 URL、分 P 范围、子目录与下载选项
+  4. **音频提取与规整**：本地批量提取缺失音频、规则预览表格对比原名/新名及冲突检测后确认执行
+  5. **弹幕直出 ASS**：选择当前弹幕或历史弹幕（起止日期、断点续抓），全程零 `.xml`
+  6. **本地索引管理**：按关键词 / UP 主 / 收藏夹筛选表格、导出清单、手动标记忽略
+  7. **存量迁移与防重**：一键导入 `downfav.list`、存量目录对账预览表格确认入库
+  8. **配置与环境总览**：查看当前 `config.toml` 路径与参数、生成配置模板、检测 `ffmpeg` 与索引统计
+
+---
+
+## CLI 完整命令参考
+
+### 全局选项
+
+```text
+-c, --config <path>   指定 config.toml 路径（优先级高于 BILI_CONFIG 与默认路径）
+-v, --version         显示版本号并退出
+    --help            查看帮助
+```
+
+### 命令速查
+
+| 命令 | 参数与常用选项 | 说明 |
+| :--- | :--- | :--- |
+| `bili init` | `[--storage-root <dir>] [--force]` | 生成 `config.toml` 模板并检测 `ffmpeg` |
+| `bili tui`（或无参 `bili`） | — | 启动 Textual 交互菜单 |
+| `bili auth login` | — | 终端二维码扫码登录并保存 `0600` 凭证 |
+| `bili auth status` | — | 查看登录有效性、昵称、UID 与大会员状态 |
+| `bili auth refresh` | — | 检查并尝试续期当前登录态 |
+| `bili fav list` | — | 动态列出登录账号下全部收藏夹 |
+| `bili fav sync <fav>` | `[--dry-run] [--audio-only] [--max-height N] [--danmaku] [--extract-audio]` | 按名称或 ID 增量同步指定收藏夹 |
+| `bili dl <target>` | `[--pages 1-3,5] [--dry-run] [--audio-only] [--max-height N] [--danmaku] [--extract-audio] [--subdir S]` | 下载单视频、多分 P 范围或合集 |
+| `bili audio extract` | `[--dir P] [--fav F] [--missing] [--format mp3\|m4a]` | 从本地视频批量提取音频（自动镜像子目录） |
+| `bili audio rename` | `[--dir P] [--rule R]... [--regex EXPR] [--apply]` | 规整音频文件名并同步 SQLite（默认仅预览） |
+| `bili danmaku fetch <target>` | `[-p/--page N] [--mode current\|history] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [-o/--output P]` | 拉取当前或历史弹幕并直出 `.ass`（零 `.xml`） |
+| `bili lib ls` | `[-k/--keyword K] [-u/--uploader U] [-f/--fav F] [-s/--status S] [--missing-audio] [-n/--limit N]` | 查询本地 SQLite 媒体索引 |
+| `bili lib export <output>` | — | 导出纯文本已下载备份清单 |
+| `bili lib mark-ignored <bvid>` | `[-p/--page N] [--note TEXT]` | 手动标记指定视频为已拥有/忽略 |
+| `bili migrate import-downfav <path>` | — | 幂等导入旧版 `downfav.list` 至 SQLite 基线 |
+| `bili migrate claim-existing <fav>` | `[--dir P] [--type video\|audio] [--apply]` | 对账认领存量目录文件（默认仅预览） |
+
+### 常用示例
 
 ```bash
-# 1. 认证（终端扫码，凭证权限自动设为 0600）
+# 认证
 uv run bili auth login
 uv run bili auth status
 
-# 2. 收藏夹与单视频/合集下载（默认 720p + HEVC 优先，可 --max-height 覆盖）
+# 下载与同步（默认 720p + HEVC 优先，3P+ 自动建「视频名/分P名」子目录）
 uv run bili fav list
 uv run bili fav sync Ai --dry-run
 uv run bili fav sync Ai --max-height 1080 --danmaku --extract-audio
-uv run bili dl BV1xx411c7mD --pages 1-3 --audio-only
+uv run bili dl BV1xx411c7mD --pages 1-3 --audio-only --subdir 合集
 
-# 3. 音频提取（默认高质量 MP3 + 2-pass -14 LUFS loudnorm）与可预览重命名
+# 音频提取与文件名规整
 uv run bili audio extract --missing
 uv run bili audio extract --fav Ai --format m4a
-uv run bili audio rename              # 默认仅预览
-uv run bili audio rename --apply      # 确认执行并同步 SQLite 相对路径
+uv run bili audio rename                           # 默认仅预览与冲突检测
+uv run bili audio rename --rule book_title --apply # 确认执行并同步 SQLite 相对路径
 
-# 4. 弹幕直出 ASS（零 XML 落盘）
+# 弹幕直出 ASS（零 XML 落盘）
 uv run bili danmaku fetch BV1xx411c7mD --mode current
 uv run bili danmaku fetch BV1xx411c7mD --mode history --from 2024-01-01 --to 2024-01-31
 
-# 5. 本地索引查询、导出与忽略
-uv run bili lib ls --keyword 星夜
+# 本地索引查询、导出与忽略
+uv run bili lib ls --keyword 星夜 --missing-audio
 uv run bili lib export backup.txt
 uv run bili lib mark-ignored BV1xxxxxxxxxx --note "早期已重命名保留"
 ```
 
 ---
 
-## 远端存量机器首次部署与防重迁移
+## 远端存量机器首次部署与三层防重迁移
 
-本工具采用**单文件 SQLite（`<storage_root>/bili.db`）+ 相对路径**，在开发机与存量存储机分离部署时按以下步骤无缝接管老数据：
+本工具采用**单文件 SQLite（`<storage_root>/bili.db`）+ 相对路径**，在开发机与存量音视频机器分离部署时按以下顺序接管老数据：
 
 ```bash
-# 1. 在存量机器同步环境并指向真实音视频根目录
+# 1. 在存量机器安装依赖并初始化配置（指向真实音视频根目录）
 uv sync --python 3.12
 uv run bili init --storage-root /mnt/ssd/pan/bilibili
 
-# 2. 扫码登录
+# 2. 终端扫码登录（SSH 无桌面环境可用）
 uv run bili auth login
 
-# 3. 第一层防重：幂等导入旧版 downfav.list（160 条记录）
+# 3. 第一层防重：幂等导入旧版 downfav.list（160 条记录，含 _pN）
 uv run bili migrate import-downfav legacy/downfav.list
 
-# 4. 第二层防重：存量目录对账预览与确认认领（兼容旧版特殊字符与截断命名）
+# 4. 第二层防重：存量目录对账预览与确认认领（兼容旧版 "'/|:?* -> - 与 80 字符截断命名）
 uv run bili migrate claim-existing VC.02          # 预览
-uv run bili migrate claim-existing VC.02 --apply  # 确认入库
+uv run bili migrate claim-existing VC.02 --apply  # 确认入库（可加 --type audio 或 --dir）
 
-# 5. 第三层防重：正式同步前先 --dry-run 确认待下载清单
+# 5. 第三层防重：正式同步前先 --dry-run 核对清单
 uv run bili fav sync VC.02 --dry-run
 ```
+
+> 极少数既不在 `downfav.list` 中、又曾被旧脚本大幅重命名的早期文件，可通过 `uv run bili lib mark-ignored <BVID>` 手动标记兜底。
+
+---
+
+## 常见问题（FAQ）
+
+1. **执行 `uv run bili init` 后没在项目目录看到 `config.toml`？**
+   默认生成在 `~/.config/bili/config.toml`（可在 TUI 按 `8` 或运行 `cat ~/.config/bili/config.toml` 查看）。若想放当前目录，请使用 `uv run bili -c ./config.toml init --storage-root <目录>`。
+2. **更换电脑或修改外部 SSD 挂载点怎么办？**
+   将整个 `<storage_root>` 目录（含 `bili.db`、`video/`、`audio/`）拷走或重新挂载后，只需修改 `config.toml` 中的 `[storage].root`，库内全部相对路径自动生效。
+3. **提示 Cookie 需要续期或历史弹幕无权限？**
+   B 站主动刷新 Cookie 需要额外 `CorrespondPath` 校验，安全起见可直接重新运行 `uv run bili auth login` 扫码更新。历史弹幕依赖有效登录态/大会员权限；抓取中途若中断或受限，已完成日期的进度和弹幕会保留在 SQLite 中，恢复后重跑即可断点续抓。
+4. **怎么确认 `ffmpeg` 已就绪？**
+   运行 `uv run bili init`（新配置时）或在 TUI 中按 `8` 查看「配置与环境总览」中的 `ffmpeg` 路径。
 
 ---
 
 ## 开发与测试
 
 ```bash
-uv run pytest
+uv run pytest -v
 uv run ruff check .
+```
+
+项目结构概览：
+
+```text
+src/bili/
+├── config.py        # TOML 配置加载、校验与相对路径安全转换
+├── models.py        # 数据模型、异常与进度回调协议
+├── db.py            # 单文件 SQLite 索引（纯参数化 SQL）
+├── api.py           # B 站 HTTP 客户端（限速、超时、退避重试）
+├── auth.py          # 扫码登录、0600 凭证、状态自检与兜底模式
+├── downloader.py    # yt-dlp 封装、格式降级、多分 P 子目录与同名保护
+├── audio.py         # 双路径音频提取、2-pass loudnorm / m4a、标签封面与规整
+├── danmaku.py       # 纯 Python Protobuf 解码、历史断点续抓、内存直出 ASS
+├── migration.py     # downfav.list 幂等导入、存量对账认领与清单导出
+├── cli.py           # Typer + Rich 命令行入口与 TUI 路由
+└── tui/             # Textual 交互菜单（8 项面板 + 异步日志栏）
 ```
