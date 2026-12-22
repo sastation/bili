@@ -24,6 +24,7 @@ def test_default_config_values() -> None:
     assert cfg.download.video.codec_preference == ("hevc", "avc", "av1")
     assert cfg.download.video.prefer_higher_bitrate is True
     assert cfg.download.video.container == "mp4"
+    assert cfg.download.multipart_subdir_above == 2
     assert cfg.audio.output_format == "mp3"
     assert cfg.audio.mp3_quality == "vbr2"
     assert cfg.audio.loudnorm_enabled is True
@@ -93,3 +94,12 @@ def test_invalid_config_raises(tmp_path: Path) -> None:
     cfg_path.write_text('[audio]\noutput_format = "wav"\n', encoding="utf-8")
     with pytest.raises(ConfigError):
         load_config(cfg_path)
+
+    bad_mp = tmp_path / "bad_mp.toml"
+    bad_mp.write_text("[download]\nmultipart_subdir_above = 0\n", encoding="utf-8")
+    with pytest.raises(ConfigError):
+        load_config(bad_mp)
+
+    ok_mp = tmp_path / "ok_mp.toml"
+    ok_mp.write_text("[download]\nmultipart_subdir_above = 1\n", encoding="utf-8")
+    assert load_config(ok_mp).download.multipart_subdir_above == 1

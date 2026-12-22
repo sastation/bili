@@ -16,7 +16,11 @@ from mutagen.mp4 import MP4, MP4Cover
 from bili.api import BiliApiClient
 from bili.config import AppConfig, AudioConfig
 from bili.db import MediaDatabase
-from bili.downloader import sanitize_filename
+from bili.downloader import (
+    find_duplicate_part_stems,
+    resolve_page_output_location,
+    sanitize_filename,
+)
 from bili.models import (
     AudioTaskResult,
     ExternalToolError,
@@ -368,16 +372,37 @@ class AudioService:
             if item and item.source_fav_name
             else ""
         )
-        out_dir = self.config.audio_path / fav_sub if fav_sub else self.config.audio_path
+        base_out_dir = self.config.audio_path / fav_sub if fav_sub else self.config.audio_path
 
         if downloaded_audio_path is not None:
             src_path = downloaded_audio_path
-            title_base = (
-                f"{item.title} - P{page} {item.part_title}".strip()
-                if item and item.part_title and page > 1
-                else (item.title if item and item.title else bvid)
+            if detail and detail.pages:
+                total_pages = len(detail.pages)
+                dup_stems = find_duplicate_part_stems(detail.pages)
+            else:
+                same_bvid_items = self.db.query_items(keyword=bvid)
+                total_pages = sum(1 for it in same_bvid_items if it.bvid == bvid) or 1
+                dup_stems = None
+
+            title = (detail.title if detail else "") or (item.title if item else bvid)
+            part_title = item.part_title if item else ""
+            if detail and detail.pages and not part_title:
+                for pinfo in detail.pages:
+                    if pinfo.page == page:
+                        part_title = pinfo.part_title
+                        break
+
+            target_dir, stem = resolve_page_output_location(
+                base_out_dir,
+                bvid=bvid,
+                title=title,
+                page=page,
+                part_title=part_title,
+                total_pages=total_pages,
+                multipart_subdir_above=self.config.download.multipart_subdir_above,
+                duplicate_part_stems=dup_stems,
             )
-            dst_path = out_dir / f"{sanitize_filename(title_base)}.{fmt}"
+            dst_path = target_dir / f"{stem}.{fmt}"
             convert_audio_file(src_path, dst_path, self.config.audio, on_progress=on_progress)
             self._apply_tags_and_cover(dst_path, item, detail)
             src_path.unlink(missing_ok=True)
@@ -403,10 +428,14 @@ class AudioService:
             raise ExternalToolError(f"本地视频文件不存在：{src_path}")
 
         fmt = (output_format or self.config.audio.output_format).lower()
-        fav_sub = (
-            sanitize_filename(item.source_fav_name, max_len=80) if item.source_fav_name else ""
-        )
-        out_dir = self.config.audio_path / fav_sub if fav_sub else self.config.audio_path
+        try:
+            rel_parent = src_path.relative_to(self.config.video_path).parent
+            out_dir = self.config.audio_path / rel_parent
+        except ValueError:
+            fav_sub = (
+                sanitize_filename(item.source_fav_name, max_len=80) if item.source_fav_name else ""
+            )
+            out_dir = self.config.audio_path / fav_sub if fav_sub else self.config.audio_path
         dst_path = out_dir / f"{src_path.stem}.{fmt}"
 
         convert_audio_file(

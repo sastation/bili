@@ -157,3 +157,127 @@ def test_sync_favorite_skips_invalid_existing_ignored_and_dry_run(
     audio_summary = dl.download_target("BV1good00001", pages_spec="1", audio_only=True)
     assert audio_summary.downloaded == 1
     assert calls[-1]["opts"]["format"] == "ba/bestaudio/best"
+
+
+class _MultipartFakeApi:
+    def __init__(self, detail: VideoDetail) -> None:
+        self._detail = detail
+
+    def list_favorites(self, mid: str) -> list[FavoriteFolder]:
+        return [FavoriteFolder(media_id="999", title="Ai", media_count=1)]
+
+    def get_favorite_medias(self, media_id: str, page_size: int = 20) -> list[dict[str, Any]]:
+        return [
+            {
+                "bvid": self._detail.bvid,
+                "title": self._detail.title,
+                "upper": {"name": self._detail.uploader},
+                "page": len(self._detail.pages),
+            }
+        ]
+
+    def get_video_detail(self, bvid: str) -> VideoDetail:
+        return self._detail
+
+
+def test_multipart_subdir_threshold_and_pure_part_names(
+    app_config: AppConfig, db: MediaDatabase
+) -> None:
+    # 1. 默认阈值 2：3P 视频（>2）全部存入 <base>/<视频名>/<纯分P名>.<ext>
+    detail_3p = VideoDetail(
+        bvid="BV1multi00003",
+        title="经典合集",
+        uploader="UP主",
+        duration_sec=180,
+        pages=[
+            VideoPageInfo(page=1, cid=101, part_title="后来", duration_sec=60),
+            VideoPageInfo(page=2, cid=102, part_title="", duration_sec=60),  # 空标题回退 P2
+            VideoPageInfo(page=3, cid=103, part_title="约定", duration_sec=60),
+        ],
+    )
+    calls: list[dict[str, Any]] = []
+    dl = Downloader(
+        app_config,
+        db,
+        _MultipartFakeApi(detail_3p),  # type: ignore[arg-type]
+        _FakeAuth(),  # type: ignore[arg-type]
+        yt_dlp_factory=lambda opts: _FakeYdl(opts, calls),
+    )
+
+    # dry-run（fav sync）
+    plan = dl.sync_favorite("Ai", dry_run=True)
+    assert [i.target_rel_path for i in plan.items] == [
+        "video/Ai/经典合集/后来.mp4",
+        "video/Ai/经典合集/P2.mp4",
+        "video/Ai/经典合集/约定.mp4",
+    ]
+
+    # 实际下载（fav sync）
+    summary = dl.sync_favorite("Ai")
+    assert summary.downloaded == 3
+    assert db.get_item("BV1multi00003", 1).video_rel_path == "video/Ai/经典合集/后来.mp4"  # type: ignore[union-attr]
+    assert db.get_item("BV1multi00003", 2).video_rel_path == "video/Ai/经典合集/P2.mp4"  # type: ignore[union-attr]
+    assert db.get_item("BV1multi00003", 3).video_rel_path == "video/Ai/经典合集/约定.mp4"  # type: ignore[union-attr]
+
+    # 纯音频直下（dl）也按 <视频名>/<纯分P名> 存放
+    audio_sum = dl.download_target("BV1multi00003", audio_only=True)
+    assert audio_sum.downloaded == 3
+    assert db.get_item("BV1multi00003", 1).audio_rel_path == "audio/经典合集/后来.m4a"  # type: ignore[union-attr]
+    assert db.get_item("BV1multi00003", 2).audio_rel_path == "audio/经典合集/P2.m4a"  # type: ignore[union-attr]
+
+    # 2. 同视频下存在重名分 P 时自动追加 (P{page}) 防覆盖
+    detail_dup = VideoDetail(
+        bvid="BV1dup0000003",
+        title="重名合集",
+        uploader="UP主",
+        duration_sec=180,
+        pages=[
+            VideoPageInfo(page=1, cid=201, part_title="同名曲", duration_sec=60),
+            VideoPageInfo(page=2, cid=202, part_title="同名曲", duration_sec=60),
+            VideoPageInfo(page=3, cid=203, part_title="独立曲", duration_sec=60),
+        ],
+    )
+    dl_dup = Downloader(
+        app_config,
+        db,
+        _MultipartFakeApi(detail_dup),  # type: ignore[arg-type]
+        _FakeAuth(),  # type: ignore[arg-type]
+        yt_dlp_factory=lambda opts: _FakeYdl(opts, calls),
+    )
+    dup_sum = dl_dup.download_target("BV1dup0000003", dry_run=True)
+    assert [i.target_rel_path for i in dup_sum.items] == [
+        "video/重名合集/同名曲 (P1).mp4",
+        "video/重名合集/同名曲 (P2).mp4",
+        "video/重名合集/独立曲.mp4",
+    ]
+
+    # 3. 2P 视频在默认阈值 2 下保持平铺；调低为 1 后自动建子目录
+    detail_2p = VideoDetail(
+        bvid="BV1two0000002",
+        title="双P视频",
+        uploader="UP主",
+        duration_sec=120,
+        pages=[
+            VideoPageInfo(page=1, cid=301, part_title="上集", duration_sec=60),
+            VideoPageInfo(page=2, cid=302, part_title="下集", duration_sec=60),
+        ],
+    )
+    dl_2p = Downloader(
+        app_config,
+        db,
+        _MultipartFakeApi(detail_2p),  # type: ignore[arg-type]
+        _FakeAuth(),  # type: ignore[arg-type]
+        yt_dlp_factory=lambda opts: _FakeYdl(opts, calls),
+    )
+    plan_flat = dl_2p.download_target("BV1two0000002", dry_run=True)
+    assert [i.target_rel_path for i in plan_flat.items] == [
+        "video/双P视频.mp4",
+        "video/双P视频 - P2 下集.mp4",
+    ]
+
+    app_config.download.multipart_subdir_above = 1
+    plan_sub = dl_2p.download_target("BV1two0000002", dry_run=True)
+    assert [i.target_rel_path for i in plan_sub.items] == [
+        "video/双P视频/上集.mp4",
+        "video/双P视频/下集.mp4",
+    ]

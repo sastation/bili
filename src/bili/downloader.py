@@ -22,6 +22,7 @@ from bili.models import (
     ProgressCallback,
     ProgressEvent,
     VideoDetail,
+    VideoPageInfo,
 )
 
 CODEC_SORT_MAP = {
@@ -50,6 +51,46 @@ def sanitize_filename(name: str, max_len: int = 180) -> str:
     if not cleaned:
         cleaned = "untitled"
     return cleaned[:max_len]
+
+
+def find_duplicate_part_stems(pages: list[VideoPageInfo]) -> set[str]:
+    """统计清洗后重名的分 P 文件名，以便自动补充 (P{page}) 防覆盖。"""
+    counts: dict[str, int] = {}
+    for pinfo in pages:
+        stem = sanitize_filename(pinfo.part_title) if pinfo.part_title.strip() else f"P{pinfo.page}"
+        counts[stem] = counts.get(stem, 0) + 1
+    return {stem for stem, cnt in counts.items() if cnt > 1}
+
+
+def resolve_page_output_location(
+    base_dir: Path,
+    *,
+    bvid: str,
+    title: str,
+    page: int,
+    part_title: str,
+    total_pages: int,
+    multipart_subdir_above: int,
+    duplicate_part_stems: set[str] | None = None,
+) -> tuple[Path, str]:
+    """解析单分 P 的目标目录与不含扩展名的安全文件名。
+
+    当 `total_pages > multipart_subdir_above` 时，按 `<base_dir>/<视频名>/<纯分P名>` 组织；
+    若分 P 名为空回退 `P{page}`，若存在重名分 P 则追加 ` (P{page})` 防止覆盖。
+    """
+    if total_pages > multipart_subdir_above:
+        target_dir = base_dir / sanitize_filename(title or bvid, max_len=80)
+        base_stem = sanitize_filename(part_title) if part_title.strip() else f"P{page}"
+        if duplicate_part_stems and base_stem in duplicate_part_stems:
+            stem = sanitize_filename(f"{base_stem} (P{page})")
+        else:
+            stem = base_stem
+        return target_dir, stem
+
+    if page > 1:
+        raw = f"{title or bvid} - P{page} {part_title}".strip()
+        return base_dir, sanitize_filename(raw)
+    return base_dir, sanitize_filename(title or bvid)
 
 
 def parse_page_spec(spec: str, total_pages: int) -> list[int]:
@@ -350,16 +391,30 @@ class Downloader:
         write_danmaku: bool,
         extract_audio: bool,
         on_progress: ProgressCallback | None,
+        total_pages: int = 1,
+        duplicate_part_stems: set[str] | None = None,
     ) -> tuple[DownloadPlanItem, bool, str | None]:
-        display_title = f"{title} - P{page} {part_title}".strip() if part_title and page > 1 else (
-            title or bvid
+        display_title = (
+            f"{title} - P{page} {part_title}".strip()
+            if part_title and page > 1
+            else (title or bvid)
         )
-        safe_stem = sanitize_filename(display_title)
+        page_dir, safe_stem = resolve_page_output_location(
+            out_dir,
+            bvid=bvid,
+            title=title,
+            page=page,
+            part_title=part_title,
+            total_pages=total_pages,
+            multipart_subdir_above=self.config.download.multipart_subdir_above,
+            duplicate_part_stems=duplicate_part_stems,
+        )
 
         skip_item = self._check_should_skip(
-            bvid, page, display_title, audio_only=audio_only, out_dir=out_dir
+            bvid, page, safe_stem, audio_only=audio_only, out_dir=page_dir
         )
         if skip_item:
+            skip_item.title = display_title
             level = "warning" if skip_item.action in {"skip_exists", "skip_invalid"} else "info"
             _emit(
                 on_progress,
@@ -375,7 +430,7 @@ class Downloader:
                 if audio_only
                 else self.config.download.video.container
             )
-            rel = self.config.to_rel_path(out_dir / f"{safe_stem}.{ext}")
+            rel = self.config.to_rel_path(page_dir / f"{safe_stem}.{ext}")
             return (
                 DownloadPlanItem(
                     bvid=bvid,
@@ -390,7 +445,7 @@ class Downloader:
                 None,
             )
 
-        out_dir.mkdir(parents=True, exist_ok=True)
+        page_dir.mkdir(parents=True, exist_ok=True)
         # 若纯音频且本地已有视频，优先走本地提取不重复联网下载
         existing = self.db.get_item(bvid, page)
         if audio_only and existing and existing.video_rel_path:
@@ -418,14 +473,14 @@ class Downloader:
             tmp_dir.mkdir(parents=True, exist_ok=True)
             outtmpl = str(tmp_dir / f"{bvid}_p{page}.%(ext)s")
         else:
-            outtmpl = str(out_dir / f"{safe_stem}.%(ext)s")
+            outtmpl = str(page_dir / f"{safe_stem}.%(ext)s")
 
         url = f"https://www.bilibili.com/video/{bvid}"
         if page > 1:
             url = f"{url}?p={page}"
 
         opts = self._build_base_ydl_opts(
-            out_dir,
+            page_dir,
             max_height=max_height,
             audio_only=audio_only,
             dry_run=False,
@@ -474,7 +529,7 @@ class Downloader:
             if self.post_audio_hook and downloaded_path is not None:
                 self.post_audio_hook(bvid, page, downloaded_path, detail, on_progress)
             elif downloaded_path is not None:
-                final_path = out_dir / f"{safe_stem}{downloaded_path.suffix}"
+                final_path = page_dir / f"{safe_stem}{downloaded_path.suffix}"
                 if downloaded_path != final_path:
                     downloaded_path.replace(final_path)
                     downloaded_path = final_path
@@ -603,6 +658,8 @@ class Downloader:
                     detail = None
 
             if detail and detail.pages:
+                total_pages = len(detail.pages)
+                dup_stems = find_duplicate_part_stems(detail.pages)
                 for pinfo in detail.pages:
                     self.db.upsert_metadata(
                         bvid=bvid,
@@ -630,6 +687,8 @@ class Downloader:
                         write_danmaku=do_dm,
                         extract_audio=do_audio,
                         on_progress=on_progress,
+                        total_pages=total_pages,
+                        duplicate_part_stems=dup_stems,
                     )
                     self._record_summary(summary, item, ok, err)
             else:
@@ -657,6 +716,7 @@ class Downloader:
                     write_danmaku=do_dm,
                     extract_audio=do_audio,
                     on_progress=on_progress,
+                    total_pages=page_count,
                 )
                 self._record_summary(summary, item, ok, err)
 
@@ -695,6 +755,7 @@ class Downloader:
         out_dir = base_dir / sanitize_filename(out_subdir, max_len=80) if out_subdir else base_dir
         summary = DownloadSummary(dry_run=dry_run)
 
+        dup_stems = find_duplicate_part_stems(detail.pages) if detail.pages else None
         page_map = {p.page: p for p in detail.pages}
         for page_num in selected_pages:
             pinfo = page_map.get(page_num)
@@ -723,6 +784,8 @@ class Downloader:
                 write_danmaku=do_dm,
                 extract_audio=do_audio,
                 on_progress=on_progress,
+                total_pages=total_pages,
+                duplicate_part_stems=dup_stems,
             )
             self._record_summary(summary, item, ok, err)
 

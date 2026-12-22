@@ -19,6 +19,7 @@ rate_limit_kbps = 0                  # 下载限速（KB/s），0 表示不限�
 retries = 3                          # 下载失败重试次数
 concurrent_fragments = 4             # 分片并发数
 skip_existing_filename = true        # 目标同名文件存在时跳过并告警
+multipart_subdir_above = 2           # 总分 P 数大于此值时建「视频名/分P名」子目录（默认 2）
 write_danmaku = false                # 下载视频时是否默认联动拉取当前弹幕并直出 ASS
 extract_audio_after_video = false    # 下载视频后是否默认联动提取音频
 

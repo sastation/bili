@@ -20,6 +20,7 @@ from bili.audio import (
 )
 from bili.config import AppConfig, AudioConfig
 from bili.db import MediaDatabase
+from bili.models import VideoDetail, VideoPageInfo
 
 # 1x1 像素有效 PNG
 TINY_PNG = base64.b64decode(
@@ -156,3 +157,53 @@ def test_audio_service_extract_and_rename_preview_conflict_db_sync(
     updated = db.get_item("BV1audio0001", 1)
     assert updated is not None
     assert updated.audio_rel_path == "audio/Ai/你好.m4a"
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="需要 ffmpeg")
+def test_audio_mirrors_multipart_subdir_for_extract_and_hook(
+    app_config: AppConfig, db: MediaDatabase
+) -> None:
+    app_config.audio.output_format = "m4a"
+    svc = AudioService(app_config, db)
+
+    # 1. 本地提取音频自动镜像 <收藏夹>/<视频名>/<分P名>
+    src = _make_sample_mp4(app_config.video_path / "Ai" / "经典合集" / "后来.mp4")
+    db.upsert_metadata(
+        bvid="BV1mpAudio001",
+        page=1,
+        title="经典合集",
+        part_title="后来",
+        uploader="UP主",
+        source_fav_name="Ai",
+    )
+    db.update_video_status("BV1mpAudio001", 1, "downloaded", app_config.to_rel_path(src))
+    item = db.get_item("BV1mpAudio001", 1)
+    assert item is not None
+    out = svc.extract_for_item(item, output_format="m4a")
+    assert out == app_config.audio_path / "Ai" / "经典合集" / "后来.m4a"
+    assert db.get_item("BV1mpAudio001", 1).audio_rel_path == "audio/Ai/经典合集/后来.m4a"  # type: ignore[union-attr]
+
+    # 2. 纯音频直下回调（3P）同样按 <收藏夹>/<视频名>/<纯分P名> 落盘
+    tmp_src = _make_sample_mp4(app_config.storage_root / ".tmp_audio" / "BV1mpHook0003_p1.m4a")
+    detail = VideoDetail(
+        bvid="BV1mpHook0003",
+        title="经典合集",
+        uploader="UP主",
+        duration_sec=180,
+        pages=[
+            VideoPageInfo(page=1, cid=1, part_title="约定", duration_sec=60),
+            VideoPageInfo(page=2, cid=2, part_title="遇见", duration_sec=60),
+            VideoPageInfo(page=3, cid=3, part_title="晴天", duration_sec=60),
+        ],
+    )
+    db.upsert_metadata(
+        bvid="BV1mpHook0003",
+        page=1,
+        title="经典合集",
+        part_title="约定",
+        uploader="UP主",
+        source_fav_name="Ai",
+    )
+    svc.process_from_hook("BV1mpHook0003", 1, tmp_src, detail)
+    assert not tmp_src.exists()
+    assert db.get_item("BV1mpHook0003", 1).audio_rel_path == "audio/Ai/经典合集/约定.m4a"  # type: ignore[union-attr]

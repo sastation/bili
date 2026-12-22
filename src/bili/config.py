@@ -65,6 +65,7 @@ class DownloadConfig:
     retries: int = 3
     concurrent_fragments: int = 4
     skip_existing_filename: bool = True
+    multipart_subdir_above: int = 2
     write_danmaku: bool = False
     extract_audio_after_video: bool = False
     video: VideoDownloadConfig = field(default_factory=VideoDownloadConfig)
@@ -197,6 +198,8 @@ def _validate_config(cfg: AppConfig) -> AppConfig:
         raise ConfigError(f"不支持的 download.video.container: {cfg.download.video.container}")
     if cfg.download.video.max_height <= 0:
         raise ConfigError("download.video.max_height 必须为正整数")
+    if cfg.download.multipart_subdir_above < 1:
+        raise ConfigError("download.multipart_subdir_above 必须为大于等于 1 的整数")
     valid_codecs = {"hevc", "avc", "av1"}
     for codec in cfg.download.video.codec_preference:
         if codec not in valid_codecs:
@@ -270,6 +273,9 @@ def load_config(explicit_path: str | Path | None = None) -> AppConfig:
         ),
         skip_existing_filename=bool(
             dl_raw.get("skip_existing_filename", d.download.skip_existing_filename)
+        ),
+        multipart_subdir_above=int(
+            dl_raw.get("multipart_subdir_above", d.download.multipart_subdir_above)
         ),
         write_danmaku=bool(dl_raw.get("write_danmaku", d.download.write_danmaku)),
         extract_audio_after_video=bool(
@@ -352,6 +358,7 @@ rate_limit_kbps = 0                  # 下载限速（KB/s），0 表示不限�
 retries = 3                          # 下载失败重试次数
 concurrent_fragments = 4             # 分片并发数
 skip_existing_filename = true        # 目标同名文件存在时跳过并告警
+multipart_subdir_above = 2           # 总分 P 数大于此值时建「视频名/分P名」子目录（默认 2）
 write_danmaku = false                # 下载视频时是否默认联动拉取当前弹幕并直出 ASS
 extract_audio_after_video = false    # 下载视频后是否默认联动提取音频
 
