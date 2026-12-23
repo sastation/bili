@@ -35,3 +35,34 @@ def test_cli_init_import_query_export(tmp_path: Path) -> None:
     assert res4.exit_code == 0
     assert export_file.exists()
     assert len(export_file.read_text(encoding="utf-8").splitlines()) == 160
+
+
+def test_cli_lib_relink_preview_and_apply(tmp_path: Path) -> None:
+    from bili.config import load_config
+    from bili.db import MediaDatabase
+
+    cfg_path = tmp_path / "config.toml"
+    storage = tmp_path / "storage"
+    res_init = runner.invoke(
+        app, ["--config", str(cfg_path), "init", "--storage-root", str(storage)]
+    )
+    assert res_init.exit_code == 0
+
+    cfg = load_config(cfg_path)
+    moved = cfg.audio_path / "经典歌曲" / "xyz" / "曲目.mp3"
+    moved.parent.mkdir(parents=True, exist_ok=True)
+    moved.write_bytes(b"mp3")
+    with MediaDatabase(cfg.db_path) as db:
+        db.update_audio_status("BV1cliRelink1", 1, "downloaded", "audio/xyz/曲目.mp3", "mp3")
+
+    res_preview = runner.invoke(app, ["--config", str(cfg_path), "lib", "relink"])
+    assert res_preview.exit_code == 0
+    assert "可重连 1 条" in res_preview.stdout
+    with MediaDatabase(cfg.db_path) as db:
+        assert db.get_item("BV1cliRelink1", 1).audio_rel_path == "audio/xyz/曲目.mp3"  # type: ignore[union-attr]
+
+    res_apply = runner.invoke(app, ["--config", str(cfg_path), "lib", "relink", "--apply"])
+    assert res_apply.exit_code == 0
+    assert "已重连更新 1 条" in res_apply.stdout
+    with MediaDatabase(cfg.db_path) as db:
+        assert db.get_item("BV1cliRelink1", 1).audio_rel_path == "audio/经典歌曲/xyz/曲目.mp3"  # type: ignore[union-attr]

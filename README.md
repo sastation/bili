@@ -132,15 +132,15 @@ uv run bili tui
 uv run bili -c ./config.toml tui
 ```
 
-- **操作方式**：方向键、鼠标点击，或按数字键 **`1`–`8`** 快速切换功能，按 **`q`** 退出。
-- **异步不卡顿**：下载、音频转码、弹幕抓取等耗时任务均在后台线程执行，底部实时日志栏持续滚动输出进度。
+- **操作方式**：方向键、鼠标点击，按数字键 **`1`–`8`** 快速切换功能，按 **`l`** 随时放大/还原底部日志区，按 **`q`** 退出。
+- **异步防重入与日志放大**：点击任意异步任务按钮瞬间显示 `⏳` 运行状态并自动禁用耗时按钮防止重复点击（结束或异常后必解锁）；执行下载/同步/提取/弹幕/路径重连预览等长任务时，底部日志区自动放大至 **65% 屏高**（自动换行与滚底），顶部提供“放大/还原日志 (l)”与“清空日志”按钮，空闲时切换左侧菜单自动还原。
 - **左侧 8 项菜单**：
   1. **账号认证**：查看登录态与大会员、终端二维码扫码登录、手动刷新续期
   2. **收藏夹同步**：拉取收藏夹列表、勾选 `dry-run` / 纯音频 / 联动弹幕与抽音频 / 手动清晰度并执行同步
   3. **单视频/合集下载**：填写 BVID 或 URL、分 P 范围、子目录与下载选项
   4. **音频提取与规整**：本地批量提取缺失音频、规则预览表格对比原名/新名及冲突检测后确认执行
   5. **弹幕直出 ASS**：选择当前弹幕或历史弹幕（起止日期、断点续抓），全程零 `.xml`
-  6. **本地索引管理**：按关键词 / UP 主 / 收藏夹筛选表格、导出清单、手动标记忽略
+  6. **本地索引管理**：按关键词 / UP 主 / 收藏夹筛选表格、导出清单、手动标记忽略、预览/确认路径重连
   7. **存量迁移与防重**：一键导入 `downfav.list`、存量目录对账预览表格确认入库
   8. **配置与环境总览**：查看当前 `config.toml` 路径与参数、生成配置模板、检测 `ffmpeg` 与索引统计
 
@@ -174,6 +174,7 @@ uv run bili -c ./config.toml tui
 | `bili lib ls` | `[-k/--keyword K] [-u/--uploader U] [-f/--fav F] [-s/--status S] [--missing-audio] [-n/--limit N]` | 查询本地 SQLite 媒体索引 |
 | `bili lib export <output>` | — | 导出纯文本已下载备份清单 |
 | `bili lib mark-ignored <bvid>` | `[-p/--page N] [--note TEXT]` | 手动标记指定视频为已拥有/忽略 |
+| `bili lib relink` | `[--apply]` | 扫描手工 `mv` 移动后的断链路径并重连（默认仅预览） |
 | `bili migrate import-downfav <path>` | — | 幂等导入旧版 `downfav.list` 至 SQLite 基线 |
 | `bili migrate claim-existing <fav>` | `[--dir P] [--type video\|audio] [--apply]` | 对账认领存量目录文件（默认仅预览） |
 
@@ -200,10 +201,12 @@ uv run bili audio rename --rule book_title --apply # 确认执行并同步 SQLit
 uv run bili danmaku fetch BV1xx411c7mD --mode current
 uv run bili danmaku fetch BV1xx411c7mD --mode history --from 2024-01-01 --to 2024-01-31
 
-# 本地索引查询、导出与忽略
+# 本地索引查询、导出、忽略与断链重连
 uv run bili lib ls --keyword 星夜 --missing-audio
 uv run bili lib export backup.txt
 uv run bili lib mark-ignored BV1xxxxxxxxxx --note "早期已重命名保留"
+uv run bili lib relink                           # 预览手工移动后的断链路径重连
+uv run bili lib relink --apply                   # 确认更新库内相对路径
 ```
 
 ---
@@ -235,6 +238,21 @@ uv run bili fav sync VC.02 --dry-run
 
 ---
 
+## 已有机器日常更新（无需重新初始化数据）
+
+配置文件（`~/.config/bili/config.toml`）、扫码凭证（`credentials.json`）和数据盘（`bili.db` + `video/` + `audio/`）均位于 Git 仓库之外，且 `bili.db` 表结构保持兼容。在另一台已部署的机器上更新代码仅需：
+
+```bash
+git pull
+uv sync --python 3.12
+```
+
+- **无需**重跑 `bili init`、**无需**重新扫码登录或重导 `downfav.list`；
+- 旧 `config.toml` 中未写入的新增配置项（如 `download.multipart_subdir_above`）会自动按默认值 `2` 生效；
+- 更新后若之前手工 `mv` 整理过目录，按需运行一次 `uv run bili lib relink` 预览及 `--apply` 即可对齐路径。
+
+---
+
 ## 常见问题（FAQ）
 
 1. **执行 `uv run bili init` 后没在项目目录看到 `config.toml`？**
@@ -243,7 +261,9 @@ uv run bili fav sync VC.02 --dry-run
    将整个 `<storage_root>` 目录（含 `bili.db`、`video/`、`audio/`）拷走或重新挂载后，只需修改 `config.toml` 中的 `[storage].root`，库内全部相对路径自动生效。
 3. **提示 Cookie 需要续期或历史弹幕无权限？**
    B 站主动刷新 Cookie 需要额外 `CorrespondPath` 校验，安全起见可直接重新运行 `uv run bili auth login` 扫码更新。历史弹幕依赖有效登录态/大会员权限；抓取中途若中断或受限，已完成日期的进度和弹幕会保留在 SQLite 中，恢复后重跑即可断点续抓。
-4. **怎么确认 `ffmpeg` 已就绪？**
+4. **手工 `mv` 归类移动了下载目录，对数据有影响吗？**
+   不会触发重复下载（去重依据 `bvid` + `page`）；但库内相对路径会变成旧路径。整理完成后执行 `uv run bili lib relink`（预览）和 `uv run bili lib relink --apply`（或在 TUI 索引页点“预览路径重连 / 确认重连路径”）即可自动重新关联（音频优先按内嵌 `BVID` 标签匹配，视频按父目录+文件名匹配，弹幕 `.ass` 自动跟随视频）。
+5. **怎么确认 `ffmpeg` 已就绪？**
    运行 `uv run bili init`（新配置时）或在 TUI 中按 `8` 查看「配置与环境总览」中的 `ffmpeg` 路径。
 
 ---
@@ -267,7 +287,7 @@ src/bili/
 ├── downloader.py    # yt-dlp 封装、格式降级、多分 P 子目录与同名保护
 ├── audio.py         # 双路径音频提取、2-pass loudnorm / m4a、标签封面与规整
 ├── danmaku.py       # 纯 Python Protobuf 解码、历史断点续抓、内存直出 ASS
-├── migration.py     # downfav.list 幂等导入、存量对账认领与清单导出
+├── migration.py     # downfav.list 幂等导入、存量对账认领、清单导出与断链路径重连
 ├── cli.py           # Typer + Rich 命令行入口与 TUI 路由
 └── tui/             # Textual 交互菜单（8 项面板 + 异步日志栏）
 ```

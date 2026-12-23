@@ -66,12 +66,29 @@ def test_tui_navigation_and_core_workflows(app_config: AppConfig, db: MediaDatab
             tui.run_mig_import()
             assert db.stats()["total"] == 160
 
-            # 切换至本地索引面板并执行查询
+            # 切换至本地索引面板并执行查询与路径重连
             await pilot.press("6")
             assert switcher.current == "panel-lib"
             tui.run_lib_query()
             lib_table = tui.query_one("#lib-table", DataTable)
             assert lib_table.row_count == 100
+
+            moved_audio = app_config.audio_path / "经典歌曲" / "xyz" / "歌1.mp3"
+            moved_audio.parent.mkdir(parents=True, exist_ok=True)
+            moved_audio.write_bytes(b"mp3")
+            db.update_audio_status("BV1tuiRelink", 1, "downloaded", "audio/xyz/歌1.mp3", "mp3")
+            await pilot.click("#btn-lib-relink-preview")
+            await tui.workers.wait_for_complete()
+            await pilot.pause(0.1)
+            assert db.get_item("BV1tuiRelink", 1).audio_rel_path == "audio/xyz/歌1.mp3"  # type: ignore[union-attr]
+            # 预览完成后按 l 还原日志区，再点击确认重连按钮
+            await pilot.press("l")
+            await pilot.click("#btn-lib-relink-apply")
+            await pilot.pause(0.1)
+            assert (
+                db.get_item("BV1tuiRelink", 1).audio_rel_path  # type: ignore[union-attr]
+                == "audio/经典歌曲/xyz/歌1.mp3"
+            )
 
             # 切换至音频面板执行重命名预览
             await pilot.press("4")
@@ -80,7 +97,7 @@ def test_tui_navigation_and_core_workflows(app_config: AppConfig, db: MediaDatab
             await tui.workers.wait_for_complete()
             await pilot.pause(0.1)
             rename_table = tui.query_one("#audio-rename-table", DataTable)
-            assert rename_table.row_count == 1
+            assert rename_table.row_count == 2
 
             # 切换至配置面板检查总览信息
             await pilot.press("8")
@@ -88,7 +105,7 @@ def test_tui_navigation_and_core_workflows(app_config: AppConfig, db: MediaDatab
             tui.refresh_config_summary()
             summary = str(tui.query_one("#config-summary", Static).render())
             assert "720p" in summary
-            assert "总计 160" in summary
+            assert "总计 161" in summary
 
             await pilot.press("q")
 

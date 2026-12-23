@@ -20,10 +20,12 @@ from bili.db import MediaDatabase
 from bili.downloader import Downloader
 from bili.migration import (
     apply_claim_plan,
+    apply_relink_plan,
     export_library,
     import_downfav,
     mark_ignored,
     plan_claim_existing,
+    plan_relink_paths,
 )
 from bili.models import BiliError, DownloadSummary, ProgressEvent
 
@@ -506,6 +508,48 @@ def cmd_lib_mark_ignored(
     with MediaDatabase(cfg.db_path) as db:
         mark_ignored(db, bvid, page, note)
     console.print(f"[green]已标记忽略：[/green]{bvid} (P{page})")
+
+
+@lib_app.command("relink")
+def cmd_lib_relink(
+    ctx: typer.Context,
+    apply: Annotated[bool, typer.Option("--apply", help="确认写入 SQLite（默认仅预览）")] = False,
+) -> None:
+    """扫描手工移动后断链的本地路径并重新关联（默认仅预览）。"""
+    cfg = _load_app_config(ctx)
+    with MediaDatabase(cfg.db_path) as db:
+        plan = plan_relink_paths(db, cfg)
+        if not plan.entries:
+            console.print("[green]未发现断链路径，所有索引路径均有效。[/green]")
+            return
+        table = Table(title="断链路径重连预览")
+        table.add_column("BVID", style="cyan")
+        table.add_column("P", justify="right")
+        table.add_column("类型")
+        table.add_column("状态")
+        table.add_column("旧路径")
+        table.add_column("新路径")
+        table.add_column("说明")
+        for entry in plan.entries:
+            table.add_row(
+                entry.bvid,
+                str(entry.page),
+                entry.media_type,
+                entry.status,
+                entry.old_rel_path,
+                entry.new_rel_path or "-",
+                entry.reason,
+            )
+        console.print(table)
+        matched = sum(1 for e in plan.entries if e.status == "matched")
+        if apply:
+            updated = apply_relink_plan(db, plan)
+            console.print(f"[green]已重连更新 {updated} 条索引路径。[/green]")
+        else:
+            console.print(
+                f"[yellow]预览模式未写入数据库：[/yellow]可重连 {matched} 条，"
+                "确认无误后请加 --apply 执行。"
+            )
 
 
 @migrate_app.command("import-downfav")

@@ -143,6 +143,7 @@ rate_limit_kbps = 0                  # 下载限速（KB/s），0 表示不限�
 retries = 3                          # 下载失败重试次数
 concurrent_fragments = 4             # 分片并发数
 skip_existing_filename = true        # 目标同名文件存在时跳过并告警
+multipart_subdir_above = 2           # 总分 P 数大于此值时建「视频名/分P名」子目录（默认 2）
 write_danmaku = false                # 下载视频时是否默认联动拉取当前弹幕并直出 ASS
 extract_audio_after_video = false    # 下载视频后是否默认联动提取音频
 
@@ -295,9 +296,10 @@ CREATE INDEX IF NOT EXISTS idx_dm_cid_time ON danmaku_events (cid, progress_ms);
   - `audio_only=True`：仅选择 `ba/bestaudio`，绝不拉取视频流，交由 `audio.py` 做后处理（2-pass MP3 或无损 M4A）；
   - `dry_run=True`：启用 `skip_download` 与信息提取模式，仅返回计划下载列表；
   - **防重与同名保护**：先查 SQLite `media_items` 判断目标路径（`video_status` 或 `audio_status`）是否已完成；落盘前若目标路径已存在同名文件且 `skip_existing_filename=true`，跳过并记录告警日志；
+  - **多分 P 目录化与进度播报**：`resolve_page_output_location` / `find_duplicate_part_stems` 依据 `download.multipart_subdir_above`（默认 `2`）决定是否在总分 P 数超过阈值时按 `<基础目录>/<视频名>/<纯分P名>.<ext>` 建子目录（空名回退 `P{page}`、同视频重名追加 ` (P{page})`）；`sync_favorite` 与 `download_target` 在每项处理前播报“正在处理第 n 个，共 m 个”，并通过 `make_ytdlp_progress_hook` 节流播报 `25%` / `50%` / `75%` 与封装进度；
   - **失效视频容错**：收藏夹标题含“已失效视频”或 B 站接口返回稿件不可见错误码（如 `-404` / `62002`）时，自动将 `video_status` 标为 `invalid` 并继续处理其余条目。
 
-### 5.3 三层防重与存量迁移（`migration.py`）
+### 5.3 三层防重、存量迁移与路径重连（`migration.py`）
 
 1. **`downfav.list` 幂等导入**：
    - 逐行解析 `bilibili <BVID>` 或 `bilibili <BVID>_p<N>`（兼容空行与注释行）；
@@ -308,6 +310,9 @@ CREATE INDEX IF NOT EXISTS idx_dm_cid_time ON danmaku_events (cid, progress_ms);
    - 默认返回 `ClaimPlan` 预览列表（`exact` 精确匹配、`prefix` 前缀匹配、`unmatched` 未匹配）；仅在用户确认（CLI `--apply` / TUI 确认按钮）后写入 `bvid ↔ rel_path` 并标记 `claimed`。
 3. **手动标记与兜底**：
    - `mark-ignored` 将指定 `(bvid, page)` 标为 `ignored`（可选附带 `note`），后续同步自动跳过。
+4. **断链路径自动重连（`plan_relink_paths` / `apply_relink_plan`）**：
+   - 面向用户手工 `mv` 归类移动目录的场景，扫描 SQLite 中已断链的相对路径并在有效记录占用池之外重新定位：音频优先按内嵌 `BVID` 标签（MP3 `TXXX:BVID` / M4A `----:com.bili:bvid`）+ 文件名匹配，其次按父目录名 + 文件名与唯一同名匹配；视频按父目录名 + 文件名与唯一同名匹配；弹幕 `.ass` 优先跟随对应视频；
+   - `RelinkEntry` / `RelinkPlan` 仅为内存预览模型，确认后调用 `update_{video,audio,ass}_rel_path` 更新既有字段，**不改变 SQLite 表结构（`schema_version = 1`）**。
 
 ### 5.4 音频处理与规整（`audio.py`）
 
@@ -348,8 +353,8 @@ CREATE INDEX IF NOT EXISTS idx_dm_cid_time ON danmaku_events (cid, progress_ms);
   - 顶部标题栏：显示当前账号状态（昵称/大会员）与 `storage_root`；
   - 左侧导航菜单（`ListView`）：8 个功能模块，支持上下键、数字快捷键与鼠标点击；
   - 右侧主工作区（`ContentSwitcher`）：对应模块的表单、操作按钮、二维码面板、预览/筛选 `DataTable`；
-  - 底部实时日志栏（`RichLog`）：订阅进度回调实时滚动显示操作状态与结果。
-- **异步模型**：所有网络/下载/转码/扫描操作一律使用 Textual `@work(thread=True)` 在工作线程执行，通过 `self.call_from_thread(...)` 安全更新日志与表格，界面全程零卡顿。
+  - 底部实时日志区（`#log-container`）：含状态操作条（`#task-status`、`放大/还原日志 (l)` 与 `清空日志` 按钮）和 `RichLog`（`wrap=True`、`auto_scroll=True`）；执行长任务时自动切换 `.expanded`（65% 屏高），空闲切换左侧菜单自动还原。
+- **异步与防重入模型**：所有控件取值均在主线程读取后传入 `@work(thread=True)` 工作线程，通过 `self.call_from_thread(...)` 安全更新日志与表格；全部异步按钮统一经 `_begin_task` / `_end_task`（配合 `try ... finally`）锁定防重入并即时展示 `⏳` / `✓` 状态。
 
 ---
 
@@ -370,6 +375,7 @@ CREATE INDEX IF NOT EXISTS idx_dm_cid_time ON danmaku_events (cid, progress_ms);
 | `bili lib ls` | `[--keyword K] [--uploader U] [--fav F] [--status S]` | 本地索引管理 | 查询本地 SQLite 媒体库 |
 | `bili lib export` | `<output.txt>` | 本地索引管理 | 导出纯文本已下载备份清单 |
 | `bili lib mark-ignored` | `<bvid> [--page N] [--note ...]` | 本地索引管理 | 手动标记已拥有/忽略 |
+| `bili lib relink` | `[--apply]` | 本地索引管理 | 扫描手工移动后的断链路径并重连（默认仅预览） |
 | `bili migrate import-downfav` | `<downfav.list>` | 存量迁移与防重 | 幂等导入旧版 `downfav.list`（160 条） |
 | `bili migrate claim-existing` | `<fav> [--dir P] [--apply]` | 存量迁移与防重 | 存量目录对账预览与确认认领 |
 | `bili tui`（或无参 `bili`） | — | — | 启动 Textual 交互菜单 |

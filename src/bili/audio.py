@@ -284,6 +284,30 @@ def write_audio_tags(
         mp4.save()
 
 
+def read_audio_bvid(audio_path: Path) -> str | None:
+    """从 MP3（ID3 TXXX:BVID）或 M4A（MP4 ----:com.bili:bvid）回读 BVID。"""
+    ext = audio_path.suffix.lower()
+    try:
+        if ext == ".mp3":
+            tags = ID3(audio_path)
+            for frame in tags.getall("TXXX"):
+                if frame.desc == "BVID" and frame.text:
+                    value = str(frame.text[0]).strip()
+                    if value:
+                        return value
+        elif ext == ".m4a":
+            mp4 = MP4(audio_path)
+            if mp4.tags is not None:
+                raw_vals = mp4.tags.get("----:com.bili:bvid")
+                if raw_vals:
+                    value = bytes(raw_vals[0]).decode("utf-8", errors="ignore").strip()
+                    if value:
+                        return value
+    except Exception:
+        return None
+    return None
+
+
 def extract_song_name(
     stem: str,
     *,

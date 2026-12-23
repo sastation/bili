@@ -302,6 +302,48 @@ class MediaDatabase:
                 (status, norm_rel, audio_format, status, now, now, bvid, page),
             )
 
+    def update_video_rel_path(self, bvid: str, page: int, new_rel_path: str) -> int:
+        new_norm = _assert_relative_posix(new_rel_path)
+        now = utc_now_iso()
+        with self.conn:
+            cur = self.conn.execute(
+                """
+                UPDATE media_items
+                SET video_rel_path = ?, updated_at = ?
+                WHERE bvid = ? AND page = ?
+                """,
+                (new_norm, now, bvid, page),
+            )
+            return cur.rowcount
+
+    def update_audio_rel_path(self, bvid: str, page: int, new_rel_path: str) -> int:
+        new_norm = _assert_relative_posix(new_rel_path)
+        now = utc_now_iso()
+        with self.conn:
+            cur = self.conn.execute(
+                """
+                UPDATE media_items
+                SET audio_rel_path = ?, updated_at = ?
+                WHERE bvid = ? AND page = ?
+                """,
+                (new_norm, now, bvid, page),
+            )
+            return cur.rowcount
+
+    def update_ass_rel_path(self, bvid: str, page: int, new_rel_path: str) -> int:
+        new_norm = _assert_relative_posix(new_rel_path)
+        now = utc_now_iso()
+        with self.conn:
+            cur = self.conn.execute(
+                """
+                UPDATE media_items
+                SET ass_rel_path = ?, updated_at = ?
+                WHERE bvid = ? AND page = ?
+                """,
+                (new_norm, now, bvid, page),
+            )
+            return cur.rowcount
+
     def update_audio_rel_path_by_old(self, old_rel_path: str, new_rel_path: str) -> int:
         old_norm = _assert_relative_posix(old_rel_path)
         new_norm = _assert_relative_posix(new_rel_path)

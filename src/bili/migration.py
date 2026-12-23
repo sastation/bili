@@ -7,10 +7,11 @@ from pathlib import Path
 from typing import Literal
 
 from bili.api import BiliApiClient
+from bili.audio import read_audio_bvid
 from bili.config import AppConfig
 from bili.db import MediaDatabase
 from bili.downloader import DONE_AUDIO_STATUSES, DONE_VIDEO_STATUSES, Downloader
-from bili.models import BiliError, ClaimEntry, ClaimPlan
+from bili.models import BiliError, ClaimEntry, ClaimPlan, RelinkEntry, RelinkPlan
 
 DOWNFAV_LINE_RE = re.compile(r"^\s*bilibili\s+(BV[0-9A-Za-z]{10})(?:_p(\d+))?\s*$")
 VIDEO_EXTS = {".mp4", ".mkv", ".flv", ".webm"}
@@ -195,3 +196,227 @@ def export_library(db: MediaDatabase, output_path: str | Path) -> int:
     content = "\n".join(lines) + ("\n" if lines else "")
     dest.write_text(content, encoding="utf-8")
     return len(lines)
+
+
+def _choose_candidate(
+    candidates: list[Path],
+    claimed: set[Path],
+) -> tuple[Path | None, Literal["matched", "ambiguous", "missing"]]:
+    available = [p for p in candidates if p not in claimed]
+    if len(available) == 1:
+        return available[0], "matched"
+    if len(available) > 1:
+        return None, "ambiguous"
+    return None, "missing"
+
+
+def plan_relink_paths(db: MediaDatabase, config: AppConfig) -> RelinkPlan:
+    """扫描 SQLite 中已断链的相对路径，生成只读重连预览计划。"""
+    items = db.query_items()
+    active_video: set[str] = set()
+    active_audio: set[str] = set()
+    active_ass: set[str] = set()
+    for item in items:
+        if item.video_rel_path and config.resolve_rel_path(item.video_rel_path).exists():
+            active_video.add(item.video_rel_path)
+        if item.audio_rel_path and config.resolve_rel_path(item.audio_rel_path).exists():
+            active_audio.add(item.audio_rel_path)
+        if item.ass_rel_path and config.resolve_rel_path(item.ass_rel_path).exists():
+            active_ass.add(item.ass_rel_path)
+
+    audio_by_name: dict[str, list[Path]] = {}
+    audio_bvid_cache: dict[Path, str | None] = {}
+    if config.audio_path.exists():
+        for fp in sorted(config.audio_path.rglob("*")):
+            if not fp.is_file() or fp.suffix.lower() not in AUDIO_EXTS:
+                continue
+            rel = config.to_rel_path(fp)
+            if rel in active_audio:
+                continue
+            audio_by_name.setdefault(fp.name, []).append(fp)
+
+    video_by_name: dict[str, list[Path]] = {}
+    ass_by_name: dict[str, list[Path]] = {}
+    if config.video_path.exists():
+        for fp in sorted(config.video_path.rglob("*")):
+            if not fp.is_file():
+                continue
+            suffix = fp.suffix.lower()
+            rel = config.to_rel_path(fp)
+            if suffix in VIDEO_EXTS and rel not in active_video:
+                video_by_name.setdefault(fp.name, []).append(fp)
+            elif suffix == ".ass" and rel not in active_ass:
+                ass_by_name.setdefault(fp.name, []).append(fp)
+
+    plan = RelinkPlan()
+    claimed_audio: set[Path] = set()
+    claimed_video: set[Path] = set()
+    claimed_ass: set[Path] = set()
+
+    def _get_audio_bvid(fp: Path) -> str | None:
+        if fp not in audio_bvid_cache:
+            audio_bvid_cache[fp] = read_audio_bvid(fp)
+        return audio_bvid_cache[fp]
+
+    def _match_video(
+        old_rel: str,
+    ) -> tuple[Path | None, Literal["matched", "ambiguous", "missing"], str]:
+        old_path = Path(old_rel)
+        name_hits = video_by_name.get(old_path.name, [])
+        old_parent = old_path.parent.name
+        if old_parent and old_parent != config.storage.video_dir:
+            dir_hits = [p for p in name_hits if p.parent.name == old_parent]
+            if dir_hits:
+                cand, st = _choose_candidate(dir_hits, claimed_video)
+                reason = (
+                    "父目录与文件名一致" if st == "matched" else "存在多个同目录同名候选"
+                )
+                return cand, st, reason
+        cand, st = _choose_candidate(name_hits, claimed_video)
+        if st == "matched":
+            return cand, st, "唯一同名文件"
+        if st == "ambiguous":
+            return None, st, "存在多个同名视频候选，无法自动确定"
+        return None, "missing", "未在存储目录找到对应视频文件"
+
+    def _match_audio(
+        bvid: str, old_rel: str
+    ) -> tuple[Path | None, Literal["matched", "ambiguous", "missing"], str]:
+        old_path = Path(old_rel)
+        name_hits = audio_by_name.get(old_path.name, [])
+        # 1. 优先按音频标签 BVID + 文件名精确匹配
+        bvid_hits = [p for p in name_hits if _get_audio_bvid(p) == bvid]
+        if bvid_hits:
+            cand, st = _choose_candidate(bvid_hits, claimed_audio)
+            reason = (
+                "标签 BVID 与文件名一致" if st == "matched" else "存在多个同 BVID 同名候选"
+            )
+            return cand, st, reason
+        # 2. 次优按父目录名 + 文件名匹配（如 audio/xyz/a.m4a -> audio/经典歌曲/xyz/a.m4a）
+        old_parent = old_path.parent.name
+        if old_parent and old_parent != config.storage.audio_dir:
+            dir_hits = [p for p in name_hits if p.parent.name == old_parent]
+            if dir_hits:
+                cand, st = _choose_candidate(dir_hits, claimed_audio)
+                reason = (
+                    "父目录与文件名一致" if st == "matched" else "存在多个同目录同名候选"
+                )
+                return cand, st, reason
+        # 3. 兜底：唯一同名文件
+        cand, st = _choose_candidate(name_hits, claimed_audio)
+        if st == "matched":
+            return cand, st, "唯一同名文件"
+        if st == "ambiguous":
+            return None, st, "存在多个同名音频候选，无法自动确定"
+        return None, "missing", "未在存储目录找到对应音频文件"
+
+    for item in items:
+        resolved_video_abs: Path | None = None
+        if item.video_rel_path:
+            if item.video_rel_path in active_video:
+                resolved_video_abs = config.resolve_rel_path(item.video_rel_path)
+            else:
+                cand, st, reason = _match_video(item.video_rel_path)
+                if cand is not None:
+                    claimed_video.add(cand)
+                    resolved_video_abs = cand
+                    new_rel = config.to_rel_path(cand)
+                else:
+                    new_rel = None
+                plan.entries.append(
+                    RelinkEntry(
+                        bvid=item.bvid,
+                        page=item.page,
+                        media_type="video",
+                        old_rel_path=item.video_rel_path,
+                        new_rel_path=new_rel,
+                        status=st,
+                        reason=reason,
+                    )
+                )
+
+        if item.audio_rel_path and item.audio_rel_path not in active_audio:
+            cand, st, reason = _match_audio(item.bvid, item.audio_rel_path)
+            if cand is not None:
+                claimed_audio.add(cand)
+                new_rel = config.to_rel_path(cand)
+            else:
+                new_rel = None
+            plan.entries.append(
+                RelinkEntry(
+                    bvid=item.bvid,
+                    page=item.page,
+                    media_type="audio",
+                    old_rel_path=item.audio_rel_path,
+                    new_rel_path=new_rel,
+                    status=st,
+                    reason=reason,
+                )
+            )
+
+        if item.ass_rel_path and item.ass_rel_path not in active_ass:
+            ass_cand: Path | None = None
+            ass_status: Literal["matched", "ambiguous", "missing"] = "missing"
+            ass_reason = "未在存储目录找到对应 ASS 字幕"
+            if resolved_video_abs is not None:
+                companion = resolved_video_abs.with_suffix(".ass")
+                if companion.exists() and companion not in claimed_ass:
+                    rel_comp = config.to_rel_path(companion)
+                    if rel_comp not in active_ass:
+                        ass_cand = companion
+                        ass_status = "matched"
+                        ass_reason = "跟随视频同目录同名匹配"
+
+            if ass_cand is None:
+                old_ass = Path(item.ass_rel_path)
+                name_hits = ass_by_name.get(old_ass.name, [])
+                old_parent = old_ass.parent.name
+                if old_parent and old_parent != config.storage.video_dir:
+                    dir_hits = [p for p in name_hits if p.parent.name == old_parent]
+                    if dir_hits:
+                        ass_cand, ass_status = _choose_candidate(dir_hits, claimed_ass)
+                        ass_reason = (
+                            "父目录与文件名一致"
+                            if ass_status == "matched"
+                            else "存在多个同目录同名 ASS 候选"
+                        )
+                if ass_cand is None and ass_status == "missing":
+                    ass_cand, ass_status = _choose_candidate(name_hits, claimed_ass)
+                    if ass_status == "matched":
+                        ass_reason = "唯一同名 ASS 文件"
+                    elif ass_status == "ambiguous":
+                        ass_reason = "存在多个同名 ASS 候选，无法自动确定"
+
+            if ass_cand is not None:
+                claimed_ass.add(ass_cand)
+                new_ass_rel: str | None = config.to_rel_path(ass_cand)
+            else:
+                new_ass_rel = None
+            plan.entries.append(
+                RelinkEntry(
+                    bvid=item.bvid,
+                    page=item.page,
+                    media_type="ass",
+                    old_rel_path=item.ass_rel_path,
+                    new_rel_path=new_ass_rel,
+                    status=ass_status,
+                    reason=ass_reason,
+                )
+            )
+
+    return plan
+
+
+def apply_relink_plan(db: MediaDatabase, plan: RelinkPlan) -> int:
+    """将预览确认后的重连路径写入 SQLite，返回实际更新条数。"""
+    updated = 0
+    for entry in plan.entries:
+        if entry.status != "matched" or not entry.new_rel_path:
+            continue
+        if entry.media_type == "video":
+            updated += db.update_video_rel_path(entry.bvid, entry.page, entry.new_rel_path)
+        elif entry.media_type == "audio":
+            updated += db.update_audio_rel_path(entry.bvid, entry.page, entry.new_rel_path)
+        elif entry.media_type == "ass":
+            updated += db.update_ass_rel_path(entry.bvid, entry.page, entry.new_rel_path)
+    return updated

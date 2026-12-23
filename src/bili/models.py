@@ -254,6 +254,26 @@ class RenamePlan:
 
 
 @dataclass(slots=True)
+class RelinkEntry:
+    """断链路径重连单条预览项。"""
+
+    bvid: str
+    page: int
+    media_type: Literal["video", "audio", "ass"]
+    old_rel_path: str
+    new_rel_path: str | None
+    status: Literal["matched", "ambiguous", "missing"]
+    reason: str = ""
+
+
+@dataclass(slots=True)
+class RelinkPlan:
+    """断链路径重连完整计划。"""
+
+    entries: list[RelinkEntry] = field(default_factory=list)
+
+
+@dataclass(slots=True)
 class AudioTaskResult:
     """音频批量提取/转码结果统计。"""
 

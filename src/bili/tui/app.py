@@ -29,12 +29,14 @@ from textual.widgets import (
 from bili.config import load_config, resolve_config_path, write_example_config
 from bili.migration import (
     apply_claim_plan,
+    apply_relink_plan,
     export_library,
     import_downfav,
     mark_ignored,
     plan_claim_existing,
+    plan_relink_paths,
 )
-from bili.models import BiliError, ClaimPlan, ProgressEvent, RenamePlan
+from bili.models import BiliError, ClaimPlan, ProgressEvent, RelinkPlan, RenamePlan
 from bili.tui.context import AppContext
 
 MENU_ITEMS: list[tuple[str, str]] = [
@@ -59,6 +61,7 @@ ASYNC_BUTTON_IDS: tuple[str, ...] = (
     "btn-audio-rename-preview",
     "btn-audio-rename-apply",
     "btn-dm-fetch",
+    "btn-lib-relink-preview",
     "btn-mig-claim-preview",
 )
 
@@ -176,6 +179,7 @@ class BiliApp(App[None]):
         self.ctx = context
         self._last_rename_plan: RenamePlan | None = None
         self._last_claim_plan: ClaimPlan | None = None
+        self._last_relink_plan: RelinkPlan | None = None
         self._busy_task: str | None = None
         self._log_expanded: bool = False
 
@@ -431,6 +435,8 @@ class BiliApp(App[None]):
                 Button("查询索引", id="btn-lib-query", variant="primary"),
                 Button("导出清单", id="btn-lib-export"),
                 Button("标记忽略", id="btn-lib-ignore", variant="warning"),
+                Button("预览路径重连", id="btn-lib-relink-preview"),
+                Button("确认重连路径", id="btn-lib-relink-apply", variant="warning"),
                 classes="btn-row",
             ),
             DataTable(id="lib-table"),
@@ -629,6 +635,11 @@ class BiliApp(App[None]):
             self.run_lib_export()
         elif bid == "btn-lib-ignore":
             self.run_lib_ignore()
+        elif bid == "btn-lib-relink-preview":
+            if self._begin_task("扫描断链路径", expand_log=True):
+                self._worker_relink_preview()
+        elif bid == "btn-lib-relink-apply":
+            self.run_relink_apply()
         elif bid == "btn-mig-import":
             self.run_mig_import()
         elif bid == "btn-mig-claim-preview":
@@ -734,6 +745,15 @@ class BiliApp(App[None]):
         applied = apply_claim_plan(self.ctx.db, self._last_claim_plan)
         self.log_msg("success", f"已认领入库 {applied} 条记录。")
         self._last_claim_plan = None
+
+    def run_relink_apply(self) -> None:
+        if not self._last_relink_plan:
+            self.log_msg("warning", "请先点击“预览路径重连”扫描断链路径。")
+            return
+        updated = apply_relink_plan(self.ctx.db, self._last_relink_plan)
+        self.log_msg("success", f"已重连更新 {updated} 条索引路径。")
+        self._last_relink_plan = None
+        self.run_lib_query()
 
     # ---- 后台异步 Workers（耗时任务不阻塞界面） ----
 
@@ -1004,6 +1024,38 @@ class BiliApp(App[None]):
             self.call_from_thread(_update)
         except BiliError as exc:
             self.call_from_thread(self.log_msg, "error", f"对账预览失败：{exc}")
+        finally:
+            self.call_from_thread(self._end_task, task_name)
+
+    @work(thread=True)
+    def _worker_relink_preview(self) -> None:
+        task_name = "扫描断链路径"
+        try:
+            plan = plan_relink_paths(self.ctx.db, self.ctx.config)
+            self._last_relink_plan = plan
+
+            def _update() -> None:
+                if not plan.entries:
+                    self.log_msg("success", "未发现断链路径，所有索引路径均有效。")
+                    return
+                for e in plan.entries:
+                    target = e.new_rel_path or "-"
+                    level = "success" if e.status == "matched" else "warning"
+                    self.log_msg(
+                        level,
+                        f"[{e.status}] {e.bvid} P{e.page} ({e.media_type}): "
+                        f"{e.old_rel_path} -> {target}（{e.reason}）",
+                    )
+                matched = sum(1 for e in plan.entries if e.status == "matched")
+                self.log_msg(
+                    "info",
+                    f"扫描完成：发现 {len(plan.entries)} 条断链，可重连 {matched} 条，"
+                    "核对后点击“确认重连路径”。",
+                )
+
+            self.call_from_thread(_update)
+        except BiliError as exc:
+            self.call_from_thread(self.log_msg, "error", f"扫描断链路径失败：{exc}")
         finally:
             self.call_from_thread(self._end_task, task_name)
 
