@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from pathlib import Path
 from unittest.mock import patch
 
-from textual.widgets import ContentSwitcher, DataTable, Input, Static
+from textual.containers import Vertical
+from textual.widgets import Button, ContentSwitcher, DataTable, Input, Static
 from typer.testing import CliRunner
 
 from bili.api import BiliApiClient
@@ -87,6 +89,93 @@ def test_tui_navigation_and_core_workflows(app_config: AppConfig, db: MediaDatab
             summary = str(tui.query_one("#config-summary", Static).render())
             assert "720p" in summary
             assert "总计 160" in summary
+
+            await pilot.press("q")
+
+    asyncio.run(_run())
+    ctx.api.close()
+
+
+def test_tui_log_expand_clear_and_task_lock(app_config: AppConfig, db: MediaDatabase) -> None:
+    gate = threading.Event()
+    started = threading.Event()
+    call_count = {"n": 0}
+    should_fail = {"flag": False}
+
+    class _SlowDownloader(Downloader):
+        def download_target(self, target: str, **kwargs):  # type: ignore[override]
+            call_count["n"] += 1
+            started.set()
+            gate.wait(timeout=3.0)
+            if should_fail["flag"]:
+                from bili.models import BiliError
+
+                raise BiliError("模拟异常")
+            from bili.models import DownloadSummary
+
+            return DownloadSummary(downloaded=1)
+
+    ctx = _make_ctx(app_config, db)
+    ctx.downloader = _SlowDownloader(app_config, db, ctx.api, ctx.auth)
+    tui = BiliApp(ctx)
+
+    async def _run() -> None:
+        async with tui.run_test(size=(120, 40)) as pilot:
+            log_box = tui.query_one("#log-container", Vertical)
+            toggle_btn = tui.query_one("#btn-log-toggle", Button)
+            dl_btn = tui.query_one("#btn-dl-run", Button)
+            status = tui.query_one("#task-status", Static)
+
+            # 1. 手动按 l 快捷键与点击按钮切换放大/还原
+            assert not log_box.has_class("expanded")
+            await pilot.press("l")
+            assert log_box.has_class("expanded")
+            assert "还原日志" in str(toggle_btn.label)
+            await pilot.click("#btn-log-toggle")
+            assert not log_box.has_class("expanded")
+            assert "放大日志" in str(toggle_btn.label)
+
+            # 清空日志不报错
+            await pilot.click("#btn-log-clear")
+
+            # 2. 启动长任务：自动放大日志、禁用按钮、防重入拦截
+            await pilot.press("3")
+            tui.query_one("#dl-target", Input).value = "BV1test000001"
+            await pilot.click("#btn-dl-run")
+            await pilot.pause(0.1)
+            assert started.is_set()
+            assert log_box.has_class("expanded")
+            assert dl_btn.disabled is True
+            assert "⏳" in str(status.render())
+
+            # 再次调用 _begin_task 应被拦截，不重入
+            assert tui._begin_task("重复任务") is False
+            assert call_count["n"] == 1
+
+            # 放行完成：按钮解锁、状态恢复 ✓
+            gate.set()
+            await tui.workers.wait_for_complete()
+            await pilot.pause(0.1)
+            assert dl_btn.disabled is False
+            assert "✓" in str(status.render())
+
+            # 空闲时切换左侧菜单，日志区自动还原
+            await pilot.press("6")
+            assert not log_box.has_class("expanded")
+
+            # 3. 异常任务也必须解锁按钮
+            gate.clear()
+            started.clear()
+            should_fail["flag"] = True
+            await pilot.press("3")
+            await pilot.click("#btn-dl-run")
+            await pilot.pause(0.1)
+            assert dl_btn.disabled is True
+            gate.set()
+            await tui.workers.wait_for_complete()
+            await pilot.pause(0.1)
+            assert dl_btn.disabled is False
+            assert "✓" in str(status.render())
 
             await pilot.press("q")
 

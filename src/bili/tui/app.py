@@ -48,6 +48,20 @@ MENU_ITEMS: list[tuple[str, str]] = [
     ("panel-config", "8. 配置与环境总览"),
 ]
 
+ASYNC_BUTTON_IDS: tuple[str, ...] = (
+    "btn-auth-status",
+    "btn-auth-login",
+    "btn-auth-refresh",
+    "btn-fav-list",
+    "btn-fav-sync",
+    "btn-dl-run",
+    "btn-audio-extract",
+    "btn-audio-rename-preview",
+    "btn-audio-rename-apply",
+    "btn-dm-fetch",
+    "btn-mig-claim-preview",
+)
+
 
 class BiliApp(App[None]):
     """Bilibili 下载与管理工具统一 TUI 菜单。"""
@@ -112,9 +126,30 @@ class BiliApp(App[None]):
         min-height: 6;
         margin-top: 1;
     }
-    #log-panel {
-        height: 9;
+    #log-container {
+        height: 11;
         border-top: solid $primary;
+    }
+    #log-container.expanded {
+        height: 65%;
+    }
+    #log-bar {
+        height: 1;
+        background: $panel;
+        padding: 0 1;
+    }
+    #task-status {
+        width: 1fr;
+    }
+    .mini-btn {
+        height: 1;
+        border: none;
+        min-width: 10;
+        padding: 0 1;
+        margin-left: 1;
+    }
+    #log-panel {
+        height: 1fr;
         padding: 0 1;
     }
     #qr-view {
@@ -125,6 +160,7 @@ class BiliApp(App[None]):
 
     BINDINGS = [
         Binding("q", "quit", "退出"),
+        Binding("l", "toggle_log", "放大/还原日志"),
         Binding("1", "switch_panel('panel-auth')", "认证", show=False),
         Binding("2", "switch_panel('panel-fav')", "收藏夹", show=False),
         Binding("3", "switch_panel('panel-dl')", "下载", show=False),
@@ -140,6 +176,8 @@ class BiliApp(App[None]):
         self.ctx = context
         self._last_rename_plan: RenamePlan | None = None
         self._last_claim_plan: ClaimPlan | None = None
+        self._busy_task: str | None = None
+        self._log_expanded: bool = False
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -163,7 +201,12 @@ class BiliApp(App[None]):
                 yield self._build_lib_panel()
                 yield self._build_migrate_panel()
                 yield self._build_config_panel()
-        yield RichLog(id="log-panel", highlight=True, markup=True)
+        with Vertical(id="log-container"):
+            with Horizontal(id="log-bar"):
+                yield Static("✓ 就绪", id="task-status")
+                yield Button("放大日志 (l)", id="btn-log-toggle", classes="mini-btn")
+                yield Button("清空日志", id="btn-log-clear", classes="mini-btn")
+            yield RichLog(id="log-panel", highlight=True, markup=True, wrap=True, auto_scroll=True)
         yield Footer()
 
     def on_mount(self) -> None:
@@ -439,6 +482,49 @@ class BiliApp(App[None]):
 
     def action_switch_panel(self, panel_id: str) -> None:
         self.query_one("#workspace", ContentSwitcher).current = panel_id
+        if self._busy_task is None and self._log_expanded:
+            self.set_log_expanded(False)
+
+    def set_log_expanded(self, expanded: bool) -> None:
+        self._log_expanded = expanded
+        container = self.query_one("#log-container", Vertical)
+        toggle_btn = self.query_one("#btn-log-toggle", Button)
+        if expanded:
+            container.add_class("expanded")
+            toggle_btn.label = "还原日志 (l)"
+        else:
+            container.remove_class("expanded")
+            toggle_btn.label = "放大日志 (l)"
+
+    def action_toggle_log(self) -> None:
+        self.set_log_expanded(not self._log_expanded)
+
+    def clear_log(self) -> None:
+        self.query_one("#log-panel", RichLog).clear()
+
+    def _set_async_buttons_disabled(self, disabled: bool) -> None:
+        for btn_id in ASYNC_BUTTON_IDS:
+            self.query_one(f"#{btn_id}", Button).disabled = disabled
+
+    def _begin_task(self, task_name: str, *, expand_log: bool = False) -> bool:
+        if self._busy_task is not None:
+            self.log_msg(
+                "warning",
+                f"当前正在执行「{self._busy_task}」，请等待完成后再操作。",
+            )
+            return False
+        self._busy_task = task_name
+        self._set_async_buttons_disabled(True)
+        self.query_one("#task-status", Static).update(f"⏳ 正在执行：{task_name}...")
+        self.log_msg("info", f"▶ 正在执行：{task_name}...")
+        if expand_log:
+            self.set_log_expanded(True)
+        return True
+
+    def _end_task(self, task_name: str) -> None:
+        self._busy_task = None
+        self._set_async_buttons_disabled(False)
+        self.query_one("#task-status", Static).update(f"✓ 就绪（上次完成：{task_name}）")
 
     @on(ListView.Selected, "#sidebar")
     def handle_nav_selected(self, event: ListView.Selected) -> None:
@@ -469,14 +555,22 @@ class BiliApp(App[None]):
     @on(Button.Pressed)
     def handle_button(self, event: Button.Pressed) -> None:
         bid = event.button.id
-        if bid == "btn-auth-status":
-            self._worker_auth_status()
+        if bid == "btn-log-toggle":
+            self.action_toggle_log()
+        elif bid == "btn-log-clear":
+            self.clear_log()
+        elif bid == "btn-auth-status":
+            if self._begin_task("查看认证状态"):
+                self._worker_auth_status()
         elif bid == "btn-auth-login":
-            self._worker_auth_login()
+            if self._begin_task("扫码登录"):
+                self._worker_auth_login()
         elif bid == "btn-auth-refresh":
-            self._worker_auth_refresh()
+            if self._begin_task("刷新登录态"):
+                self._worker_auth_refresh()
         elif bid == "btn-fav-list":
-            self._worker_fav_list()
+            if self._begin_task("拉取收藏夹列表"):
+                self._worker_fav_list()
         elif bid == "btn-fav-sync":
             fav = self.query_one("#fav-input", Input).value.strip()
             height_raw = self.query_one("#fav-height", Input).value.strip()
@@ -487,7 +581,8 @@ class BiliApp(App[None]):
             if not fav:
                 self.log_msg("warning", "请先输入收藏夹名称或 ID。")
                 return
-            self._worker_fav_sync(fav, height_raw, dry_run, audio_only, dm, ext_audio)
+            if self._begin_task(f"同步收藏夹「{fav}」", expand_log=True):
+                self._worker_fav_sync(fav, height_raw, dry_run, audio_only, dm, ext_audio)
         elif bid == "btn-dl-run":
             target = self.query_one("#dl-target", Input).value.strip()
             pages = self.query_one("#dl-pages", Input).value.strip()
@@ -500,19 +595,23 @@ class BiliApp(App[None]):
             if not target:
                 self.log_msg("warning", "请输入 BVID 或视频链接。")
                 return
-            self._worker_dl_run(
-                target, pages, height_raw, subdir, dry_run, audio_only, dm, ext_audio
-            )
+            if self._begin_task(f"下载 {target}", expand_log=True):
+                self._worker_dl_run(
+                    target, pages, height_raw, subdir, dry_run, audio_only, dm, ext_audio
+                )
         elif bid == "btn-audio-extract":
             dir_raw = self.query_one("#audio-dir", Input).value.strip()
             fmt_val = str(self.query_one("#audio-format", Select).value)
-            self._worker_audio_extract(dir_raw, fmt_val)
+            if self._begin_task("批量提取音频", expand_log=True):
+                self._worker_audio_extract(dir_raw, fmt_val)
         elif bid == "btn-audio-rename-preview":
             dir_raw = self.query_one("#audio-dir", Input).value.strip()
             regex_raw = self.query_one("#audio-regex", Input).value.strip()
-            self._worker_audio_rename_preview(dir_raw, regex_raw)
+            if self._begin_task("预览音频重命名"):
+                self._worker_audio_rename_preview(dir_raw, regex_raw)
         elif bid == "btn-audio-rename-apply":
-            self._worker_audio_rename_apply()
+            if self._begin_task("执行音频重命名"):
+                self._worker_audio_rename_apply()
         elif bid == "btn-dm-fetch":
             target = self.query_one("#dm-target", Input).value.strip()
             page_raw = self.query_one("#dm-page", Input).value.strip() or "1"
@@ -522,7 +621,8 @@ class BiliApp(App[None]):
             if not target:
                 self.log_msg("warning", "请输入 BVID 或视频链接。")
                 return
-            self._worker_dm_fetch(target, page_raw, mode, date_from, date_to)
+            if self._begin_task(f"抓取弹幕 {target}", expand_log=True):
+                self._worker_dm_fetch(target, page_raw, mode, date_from, date_to)
         elif bid == "btn-lib-query":
             self.run_lib_query()
         elif bid == "btn-lib-export":
@@ -537,7 +637,8 @@ class BiliApp(App[None]):
             if not fav:
                 self.log_msg("warning", "请输入要对账认领的收藏夹名称或 ID。")
                 return
-            self._worker_claim_preview(fav, scan_raw)
+            if self._begin_task(f"预览存量认领「{fav}」"):
+                self._worker_claim_preview(fav, scan_raw)
         elif bid == "btn-mig-claim-apply":
             self.run_claim_apply()
         elif bid == "btn-cfg-refresh":
@@ -638,17 +739,24 @@ class BiliApp(App[None]):
 
     @work(thread=True)
     def _worker_auth_status(self) -> None:
-        st = self.ctx.auth.status()
-        text = (
-            f"模式：{st.mode} | 状态：{'已登录' if st.logged_in else '未登录/失效'}\n"
-            f"账号：{st.username or '-'} (UID: {st.mid or '-'}) | 会员：{st.vip_label or '-'}\n"
-            f"说明：{st.message}"
-        )
-        self.call_from_thread(self.query_one("#auth-summary", Static).update, text)
-        self.call_from_thread(self.log_msg, "info", f"认证检查：{st.message}")
+        task_name = "查看认证状态"
+        try:
+            st = self.ctx.auth.status()
+            text = (
+                f"模式：{st.mode} | 状态：{'已登录' if st.logged_in else '未登录/失效'}\n"
+                f"账号：{st.username or '-'} (UID: {st.mid or '-'}) | 会员：{st.vip_label or '-'}\n"
+                f"说明：{st.message}"
+            )
+            self.call_from_thread(self.query_one("#auth-summary", Static).update, text)
+            self.call_from_thread(self.log_msg, "info", f"认证检查：{st.message}")
+        except BiliError as exc:
+            self.call_from_thread(self.log_msg, "error", f"认证检查失败：{exc}")
+        finally:
+            self.call_from_thread(self._end_task, task_name)
 
     @work(thread=True)
     def _worker_auth_login(self) -> None:
+        task_name = "扫码登录"
         try:
             self.ctx.auth.login_qrcode(
                 on_qrcode=lambda url, art: (
@@ -660,17 +768,23 @@ class BiliApp(App[None]):
             self.call_from_thread(self.log_msg, "success", "扫码登录成功！")
         except BiliError as exc:
             self.call_from_thread(self.log_msg, "error", f"扫码登录失败：{exc}")
+        finally:
+            self.call_from_thread(self._end_task, task_name)
 
     @work(thread=True)
     def _worker_auth_refresh(self) -> None:
+        task_name = "刷新登录态"
         try:
             self.ctx.auth.refresh()
             self.call_from_thread(self.log_msg, "success", "登录态检查/续期完成。")
         except BiliError as exc:
             self.call_from_thread(self.log_msg, "error", f"刷新失败：{exc}")
+        finally:
+            self.call_from_thread(self._end_task, task_name)
 
     @work(thread=True)
     def _worker_fav_list(self) -> None:
+        task_name = "拉取收藏夹列表"
         try:
             folders = self.ctx.downloader.list_favorites()
 
@@ -684,6 +798,8 @@ class BiliApp(App[None]):
             self.call_from_thread(_update)
         except BiliError as exc:
             self.call_from_thread(self.log_msg, "error", f"拉取收藏夹失败：{exc}")
+        finally:
+            self.call_from_thread(self._end_task, task_name)
 
     @work(thread=True)
     def _worker_fav_sync(
@@ -695,6 +811,7 @@ class BiliApp(App[None]):
         dm: bool,
         ext_audio: bool,
     ) -> None:
+        task_name = f"同步收藏夹「{fav}」"
         try:
             max_h = self._parse_opt_int(height_raw)
             summary = self.ctx.downloader.sync_favorite(
@@ -713,6 +830,8 @@ class BiliApp(App[None]):
             )
         except (BiliError, ValueError) as exc:
             self.call_from_thread(self.log_msg, "error", f"同步失败：{exc}")
+        finally:
+            self.call_from_thread(self._end_task, task_name)
 
     @work(thread=True)
     def _worker_dl_run(
@@ -726,6 +845,7 @@ class BiliApp(App[None]):
         dm: bool,
         ext_audio: bool,
     ) -> None:
+        task_name = f"下载 {target}"
         try:
             max_h = self._parse_opt_int(height_raw)
             summary = self.ctx.downloader.download_target(
@@ -746,9 +866,12 @@ class BiliApp(App[None]):
             )
         except (BiliError, ValueError) as exc:
             self.call_from_thread(self.log_msg, "error", f"下载失败：{exc}")
+        finally:
+            self.call_from_thread(self._end_task, task_name)
 
     @work(thread=True)
     def _worker_audio_extract(self, dir_raw: str, fmt_val: str) -> None:
+        task_name = "批量提取音频"
         fmt = None if fmt_val == "default" else fmt_val
         target_dir = Path(dir_raw) if dir_raw else None
         try:
@@ -765,37 +888,53 @@ class BiliApp(App[None]):
             )
         except BiliError as exc:
             self.call_from_thread(self.log_msg, "error", f"音频提取失败：{exc}")
+        finally:
+            self.call_from_thread(self._end_task, task_name)
 
     @work(thread=True)
     def _worker_audio_rename_preview(self, dir_raw: str, regex_raw: str) -> None:
-        target_dir = Path(dir_raw) if dir_raw else None
-        plan = self.ctx.audio.plan_rename(
-            target_dir=target_dir,
-            custom_regex=regex_raw or None,
-        )
-        self._last_rename_plan = plan
-
-        def _update() -> None:
-            tbl = self.query_one("#audio-rename-table", DataTable)
-            tbl.clear()
-            for e in plan.entries:
-                tbl.add_row(e.status, e.old_rel_path, e.new_rel_path, e.reason)
-            ok = sum(1 for e in plan.entries if e.status == "ok")
-            self.log_msg(
-                "info",
-                f"重命名预览完成：可重命名 {ok} 项，请核对后点击“确认执行重命名”。",
+        task_name = "预览音频重命名"
+        try:
+            target_dir = Path(dir_raw) if dir_raw else None
+            plan = self.ctx.audio.plan_rename(
+                target_dir=target_dir,
+                custom_regex=regex_raw or None,
             )
+            self._last_rename_plan = plan
 
-        self.call_from_thread(_update)
+            def _update() -> None:
+                tbl = self.query_one("#audio-rename-table", DataTable)
+                tbl.clear()
+                for e in plan.entries:
+                    tbl.add_row(e.status, e.old_rel_path, e.new_rel_path, e.reason)
+                ok = sum(1 for e in plan.entries if e.status == "ok")
+                self.log_msg(
+                    "info",
+                    f"重命名预览完成：可重命名 {ok} 项，请核对后点击“确认执行重命名”。",
+                )
+
+            self.call_from_thread(_update)
+        except BiliError as exc:
+            self.call_from_thread(self.log_msg, "error", f"重命名预览失败：{exc}")
+        finally:
+            self.call_from_thread(self._end_task, task_name)
 
     @work(thread=True)
     def _worker_audio_rename_apply(self) -> None:
-        if not self._last_rename_plan:
-            self.call_from_thread(self.log_msg, "warning", "请先点击“预览重命名”。")
-            return
-        renamed = self.ctx.audio.apply_rename(self._last_rename_plan)
-        self._last_rename_plan = None
-        self.call_from_thread(self.log_msg, "success", f"已重命名 {renamed} 个文件并同步 SQLite。")
+        task_name = "执行音频重命名"
+        try:
+            if not self._last_rename_plan:
+                self.call_from_thread(self.log_msg, "warning", "请先点击“预览重命名”。")
+                return
+            renamed = self.ctx.audio.apply_rename(self._last_rename_plan)
+            self._last_rename_plan = None
+            self.call_from_thread(
+                self.log_msg, "success", f"已重命名 {renamed} 个文件并同步 SQLite。"
+            )
+        except BiliError as exc:
+            self.call_from_thread(self.log_msg, "error", f"重命名执行失败：{exc}")
+        finally:
+            self.call_from_thread(self._end_task, task_name)
 
     @work(thread=True)
     def _worker_dm_fetch(
@@ -806,6 +945,7 @@ class BiliApp(App[None]):
         date_from: str | None,
         date_to: str | None,
     ) -> None:
+        task_name = f"抓取弹幕 {target}"
         try:
             page_num = int(page_raw)
             if mode == "history":
@@ -829,9 +969,12 @@ class BiliApp(App[None]):
             )
         except (BiliError, ValueError) as exc:
             self.call_from_thread(self.log_msg, "error", f"弹幕抓取失败：{exc}")
+        finally:
+            self.call_from_thread(self._end_task, task_name)
 
     @work(thread=True)
     def _worker_claim_preview(self, fav: str, scan_raw: str) -> None:
+        task_name = f"预览存量认领「{fav}」"
         try:
             media_type: Literal["video", "audio"] = "video"
             plan = plan_claim_existing(
@@ -861,6 +1004,8 @@ class BiliApp(App[None]):
             self.call_from_thread(_update)
         except BiliError as exc:
             self.call_from_thread(self.log_msg, "error", f"对账预览失败：{exc}")
+        finally:
+            self.call_from_thread(self._end_task, task_name)
 
 
 def launch_tui(config_path: Path | None = None) -> None:

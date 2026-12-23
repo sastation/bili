@@ -13,9 +13,17 @@ from bili.downloader import (
     Downloader,
     build_video_format_options,
     extract_bvid,
+    make_ytdlp_progress_hook,
     parse_page_spec,
 )
-from bili.models import AuthStatus, BiliError, FavoriteFolder, VideoDetail, VideoPageInfo
+from bili.models import (
+    AuthStatus,
+    BiliError,
+    FavoriteFolder,
+    ProgressEvent,
+    VideoDetail,
+    VideoPageInfo,
+)
 
 
 class _FakeAuth:
@@ -281,3 +289,68 @@ def test_multipart_subdir_threshold_and_pure_part_names(
         "video/双P视频/上集.mp4",
         "video/双P视频/下集.mp4",
     ]
+
+
+def test_progress_events_and_ytdlp_hook_throttling(
+    app_config: AppConfig, db: MediaDatabase
+) -> None:
+    # 1. yt-dlp progress hook 节流测试（10%->30%->40%->60%->80%->90%->finished）
+    hook_events: list[ProgressEvent] = []
+    hook = make_ytdlp_progress_hook("示例视频", hook_events.append)
+    for downloaded in (100, 300, 400, 600, 800, 900):
+        hook(
+            {
+                "status": "downloading",
+                "downloaded_bytes": downloaded,
+                "total_bytes": 1000,
+                "speed": 2 * 1024 * 1024,
+            }
+        )
+    hook({"status": "finished"})
+    hook({"status": "finished"})  # 重复 finished 不重复播报
+    msgs = [e.message for e in hook_events]
+    assert len(msgs) == 4
+    assert "25%" in msgs[0] and "2.0 MB/s" in msgs[0]
+    assert "50%" in msgs[1]
+    assert "75%" in msgs[2]
+    assert "流下载完成，正在封装" in msgs[3]
+
+    # 2. download_target（3P）先发「正在处理第 n 个，共 m 个」，早于「下载完成」
+    detail_3p = VideoDetail(
+        bvid="BV1prog000003",
+        title="进度合集",
+        uploader="UP主",
+        duration_sec=180,
+        pages=[
+            VideoPageInfo(page=1, cid=1, part_title="一", duration_sec=60),
+            VideoPageInfo(page=2, cid=2, part_title="二", duration_sec=60),
+            VideoPageInfo(page=3, cid=3, part_title="三", duration_sec=60),
+        ],
+    )
+    calls: list[dict[str, Any]] = []
+    events: list[ProgressEvent] = []
+    dl = Downloader(
+        app_config,
+        db,
+        _MultipartFakeApi(detail_3p),  # type: ignore[arg-type]
+        _FakeAuth(),  # type: ignore[arg-type]
+        yt_dlp_factory=lambda opts: _FakeYdl(opts, calls),
+    )
+    dl.download_target("BV1prog000003", on_progress=events.append)
+    messages = [e.message for e in events]
+    idx_p1 = next(i for i, m in enumerate(messages) if "正在处理第 1 个，共 3 个" in m)
+    idx_p1_done = next(i for i, m in enumerate(messages) if "下载完成：" in m)
+    idx_p2 = next(i for i, m in enumerate(messages) if "正在处理第 2 个，共 3 个" in m)
+    idx_p3 = next(i for i, m in enumerate(messages) if "正在处理第 3 个，共 3 个" in m)
+    assert idx_p1 < idx_p1_done < idx_p2 < idx_p3
+
+    # 确认 yt-dlp 选项确实注入了 progress_hooks
+    assert "progress_hooks" in calls[0]["opts"]
+    assert len(calls[0]["opts"]["progress_hooks"]) == 1
+
+    # 3. sync_favorite 同时播报条目进度与分 P 进度
+    sync_events: list[ProgressEvent] = []
+    dl.sync_favorite("Ai", dry_run=True, on_progress=sync_events.append)
+    sync_msgs = [e.message for e in sync_events]
+    assert any("正在处理第 1 个，共 1 个：BV1prog000003" in m for m in sync_msgs)
+    assert any("分 P（第 1 个，共 3 个）：一" in m for m in sync_msgs)

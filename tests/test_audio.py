@@ -20,7 +20,7 @@ from bili.audio import (
 )
 from bili.config import AppConfig, AudioConfig
 from bili.db import MediaDatabase
-from bili.models import VideoDetail, VideoPageInfo
+from bili.models import ProgressEvent, VideoDetail, VideoPageInfo
 
 # 1x1 像素有效 PNG
 TINY_PNG = base64.b64decode(
@@ -130,8 +130,13 @@ def test_audio_service_extract_and_rename_preview_conflict_db_sync(
     db.update_video_status("BV1audio0001", 1, "downloaded", app_config.to_rel_path(src))
 
     svc = AudioService(app_config, db)
-    res = svc.batch_extract(missing_only=True, output_format="m4a")
+    events: list[ProgressEvent] = []
+    res = svc.batch_extract(missing_only=True, output_format="m4a", on_progress=events.append)
     assert res.processed == 1
+    msgs = [e.message for e in events]
+    start_idx = next(i for i, m in enumerate(msgs) if "正在提取音频第 1 个，共 1 个" in m)
+    done_idx = next(i for i, m in enumerate(msgs) if "提取音频完成：" in m)
+    assert start_idx < done_idx
     item = db.get_item("BV1audio0001", 1)
     assert item is not None
     assert item.audio_rel_path == "audio/Ai/【合集】《你好》.m4a"

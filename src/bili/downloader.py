@@ -198,6 +198,52 @@ def _emit(
         )
 
 
+def _format_speed(speed_bps: float | int | None) -> str:
+    if not speed_bps or speed_bps <= 0:
+        return ""
+    if speed_bps >= 1024 * 1024:
+        return f" ({speed_bps / (1024 * 1024):.1f} MB/s)"
+    return f" ({speed_bps / 1024:.0f} KB/s)"
+
+
+def make_ytdlp_progress_hook(
+    label: str,
+    on_progress: ProgressCallback | None,
+) -> Callable[[dict[str, Any]], None]:
+    """构建节流的 yt-dlp 下载进度回调（仅在 25%/50%/75% 与完成封装时播报）。"""
+    milestones = (25, 50, 75)
+    reported: set[int] = set()
+    finished_reported = False
+
+    def _hook(data: dict[str, Any]) -> None:
+        nonlocal finished_reported
+        if on_progress is None:
+            return
+        status = data.get("status")
+        if status == "downloading":
+            downloaded = data.get("downloaded_bytes") or 0
+            total = data.get("total_bytes") or data.get("total_bytes_estimate") or 0
+            if total <= 0:
+                return
+            pct = (downloaded / total) * 100.0
+            reached = [m for m in milestones if pct >= m and m not in reported]
+            if not reached:
+                return
+            highest = reached[-1]
+            reported.update(reached)
+            speed_text = _format_speed(data.get("speed"))
+            _emit(
+                on_progress,
+                "download",
+                f"下载中 {label}：{highest}%{speed_text}",
+            )
+        elif status == "finished" and not finished_reported:
+            finished_reported = True
+            _emit(on_progress, "download", f"流下载完成，正在封装：{label}")
+
+    return _hook
+
+
 def _extract_downloaded_path(info: dict[str, Any] | None) -> Path | None:
     if not info:
         return None
@@ -270,6 +316,7 @@ class Downloader:
         audio_only: bool = False,
         dry_run: bool = False,
         outtmpl: str | None = None,
+        progress_hooks: list[Callable[[dict[str, Any]], None]] | None = None,
     ) -> dict[str, Any]:
         fmt_opts = build_video_format_options(
             self.config.download.video,
@@ -287,6 +334,8 @@ class Downloader:
             "overwrites": not self.config.download.skip_existing_filename,
             "writethumbnail": False,
         }
+        if progress_hooks:
+            opts["progress_hooks"] = progress_hooks
         opts.update(fmt_opts)
         opts.update(self.auth.get_ytdlp_cookie_options())
         if self.config.download.rate_limit_kbps > 0:
@@ -479,13 +528,22 @@ class Downloader:
         if page > 1:
             url = f"{url}?p={page}"
 
+        hooks = (
+            [make_ytdlp_progress_hook(safe_stem, on_progress)]
+            if on_progress is not None
+            else None
+        )
         opts = self._build_base_ydl_opts(
             page_dir,
             max_height=max_height,
             audio_only=audio_only,
             dry_run=False,
             outtmpl=outtmpl,
+            progress_hooks=hooks,
         )
+
+        start_prefix = "开始下载纯音频流" if audio_only else "开始下载"
+        _emit(on_progress, "download", f"{start_prefix}：{display_title}")
 
         try:
             with self._yt_dlp_factory(opts) as ydl:
@@ -621,7 +679,7 @@ class Downloader:
             _emit(
                 on_progress,
                 "sync",
-                f"[{idx}/{len(medias)}] 检查 {bvid} {title}",
+                f"正在处理第 {idx} 个，共 {len(medias)} 个：{bvid} {title}",
                 current=idx,
                 total=len(medias),
             )
@@ -660,7 +718,16 @@ class Downloader:
             if detail and detail.pages:
                 total_pages = len(detail.pages)
                 dup_stems = find_duplicate_part_stems(detail.pages)
-                for pinfo in detail.pages:
+                for p_idx, pinfo in enumerate(detail.pages, start=1):
+                    _emit(
+                        on_progress,
+                        "sync",
+                        f"正在处理第 {idx}/{len(medias)} 个视频的分 P"
+                        f"（第 {p_idx} 个，共 {total_pages} 个）："
+                        f"{pinfo.part_title or f'P{pinfo.page}'}",
+                        current=p_idx,
+                        total=total_pages,
+                    )
                     self.db.upsert_metadata(
                         bvid=bvid,
                         page=pinfo.page,
@@ -757,9 +824,24 @@ class Downloader:
 
         dup_stems = find_duplicate_part_stems(detail.pages) if detail.pages else None
         page_map = {p.page: p for p in detail.pages}
-        for page_num in selected_pages:
+        selected_count = len(selected_pages)
+        _emit(
+            on_progress,
+            "download",
+            f"准备处理「{detail.title}」（共 {selected_count} 个分 P）",
+            total=selected_count,
+        )
+        for idx, page_num in enumerate(selected_pages, start=1):
             pinfo = page_map.get(page_num)
             part_title = pinfo.part_title if pinfo else ""
+            _emit(
+                on_progress,
+                "download",
+                f"正在处理第 {idx} 个，共 {selected_count} 个："
+                f"{part_title or detail.title} (P{page_num})",
+                current=idx,
+                total=selected_count,
+            )
             self.db.upsert_metadata(
                 bvid=detail.bvid,
                 page=page_num,

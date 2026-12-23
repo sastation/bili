@@ -470,6 +470,12 @@ class AudioService:
             videos = sorted(
                 p for p in scan.rglob("*") if p.is_file() and p.suffix.lower() in VIDEO_EXTS
             )
+            _emit(
+                on_progress,
+                "audio",
+                f"准备提取音频（共 {len(videos)} 个视频）",
+                total=len(videos),
+            )
             for idx, vfile in enumerate(videos, start=1):
                 dst_path = self.config.audio_path / f"{vfile.stem}.{fmt}"
                 if dst_path.exists():
@@ -482,6 +488,13 @@ class AudioService:
                         total=len(videos),
                     )
                     continue
+                _emit(
+                    on_progress,
+                    "audio",
+                    f"正在提取音频第 {idx} 个，共 {len(videos)} 个：{vfile.name}",
+                    current=idx,
+                    total=len(videos),
+                )
                 try:
                     convert_audio_file(
                         vfile,
@@ -502,10 +515,24 @@ class AudioService:
 
         items = self.db.query_items(fav=fav, missing_audio=missing_only or not fav)
         candidates = [i for i in items if i.video_rel_path]
-        for _idx, item in enumerate(candidates, start=1):
+        _emit(
+            on_progress,
+            "audio",
+            f"准备批量提取音频（共 {len(candidates)} 个视频）",
+            total=len(candidates),
+        )
+        for idx, item in enumerate(candidates, start=1):
             if missing_only and item.audio_rel_path:
                 result.skipped += 1
                 continue
+            _emit(
+                on_progress,
+                "audio",
+                f"正在提取音频第 {idx} 个，共 {len(candidates)} 个："
+                f"{item.title or item.bvid} (P{item.page})",
+                current=idx,
+                total=len(candidates),
+            )
             try:
                 out_path = self.extract_for_item(
                     item, output_format=fmt, on_progress=on_progress
