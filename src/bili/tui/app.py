@@ -11,6 +11,7 @@ from textual import on, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.screen import ModalScreen
 from textual.widgets import (
     Button,
     Checkbox,
@@ -92,6 +93,78 @@ def save_tui_theme(state_path: Path, theme_name: str) -> None:
         encoding="utf-8",
     )
     tmp_path.replace(state_path)
+
+
+class ConfirmQuitModal(ModalScreen[bool]):
+    """后台任务执行中按退出键时弹出的确认对话框。"""
+
+    DEFAULT_CSS = """
+    ConfirmQuitModal {
+        align: center middle;
+        background: $background 60%;
+    }
+    #quit-dialog {
+        width: 62;
+        height: auto;
+        padding: 1 2;
+        border: thick $warning;
+        background: $surface;
+    }
+    #quit-title {
+        text-style: bold;
+        color: $warning;
+        margin-bottom: 1;
+    }
+    #quit-msg {
+        margin-bottom: 1;
+    }
+    #quit-actions {
+        height: auto;
+        align: right middle;
+    }
+    #quit-actions Button {
+        margin-left: 1;
+    }
+    """
+
+    BINDINGS = [
+        Binding("escape", "cancel", "继续执行", show=False),
+        Binding("n", "cancel", "继续执行", show=False),
+        Binding("y", "confirm", "确认退出", show=False),
+    ]
+
+    def __init__(self, task_name: str) -> None:
+        super().__init__()
+        self.task_name = task_name
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="quit-dialog"):
+            yield Static("⚠ 后台任务正在执行中", id="quit-title")
+            yield Static(
+                f"当前正在执行「{self.task_name}」，直接退出可能中断当前文件写入。\n"
+                "确定要立即退出吗？",
+                id="quit-msg",
+            )
+            with Horizontal(id="quit-actions"):
+                yield Button("继续执行 (Esc)", id="btn-quit-cancel", variant="primary")
+                yield Button("确认退出 (y)", id="btn-quit-confirm", variant="error")
+
+    def on_mount(self) -> None:
+        self.query_one("#btn-quit-cancel", Button).focus()
+
+    def action_cancel(self) -> None:
+        self.dismiss(False)
+
+    def action_confirm(self) -> None:
+        self.dismiss(True)
+
+    @on(Button.Pressed, "#btn-quit-cancel")
+    def _on_cancel_clicked(self) -> None:
+        self.dismiss(False)
+
+    @on(Button.Pressed, "#btn-quit-confirm")
+    def _on_confirm_clicked(self) -> None:
+        self.dismiss(True)
 
 
 class BiliApp(App[None]):
@@ -584,6 +657,20 @@ class BiliApp(App[None]):
 
     def action_toggle_log(self) -> None:
         self.set_log_expanded(not self._log_expanded)
+
+    def _handle_quit_confirm(self, confirmed: bool | None) -> None:
+        if confirmed:
+            self.exit()
+        else:
+            self.log_msg("info", "已取消退出，继续执行后台任务。")
+
+    async def action_quit(self) -> None:
+        if self._busy_task is None:
+            self.exit()
+            return
+        if isinstance(self.screen, ConfirmQuitModal):
+            return
+        self.push_screen(ConfirmQuitModal(self._busy_task), self._handle_quit_confirm)
 
     def clear_log(self) -> None:
         self.query_one("#log-panel", RichLog).clear()

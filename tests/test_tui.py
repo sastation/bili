@@ -20,7 +20,7 @@ from bili.danmaku import DanmakuService
 from bili.db import MediaDatabase
 from bili.downloader import Downloader
 from bili.tagger import TagService
-from bili.tui.app import BiliApp
+from bili.tui.app import BiliApp, ConfirmQuitModal
 from bili.tui.context import AppContext
 
 runner = CliRunner()
@@ -275,6 +275,74 @@ def test_tui_theme_persistence_and_fallback(app_config: AppConfig, db: MediaData
 
     asyncio.run(_run3())
     ctx3.api.close()
+
+
+def test_tui_quit_confirmation_while_task_running(app_config: AppConfig, db: MediaDatabase) -> None:
+    gate = threading.Event()
+    started = threading.Event()
+
+    class _SlowDownloader(Downloader):
+        def download_target(self, target: str, **kwargs):  # type: ignore[override]
+            started.set()
+            gate.wait(timeout=3.0)
+            from bili.models import DownloadSummary
+
+            return DownloadSummary(downloaded=1)
+
+    ctx = _make_ctx(app_config, db)
+    ctx.downloader = _SlowDownloader(app_config, db, ctx.api, ctx.auth)
+    tui = BiliApp(ctx)
+
+    async def _run() -> None:
+        try:
+            async with tui.run_test(size=(120, 40)) as pilot:
+                dl_btn = tui.query_one("#btn-dl-run", Button)
+                await pilot.press("3")
+                tui.query_one("#dl-target", Input).value = "BV1quitTest01"
+                await pilot.click("#btn-dl-run")
+                await pilot.pause(0.1)
+                assert started.is_set()
+
+                # 1. 任务运行中按 q：弹出确认框，不直接退出
+                await pilot.press("q")
+                await pilot.pause(0.1)
+                assert tui.is_running
+                assert isinstance(tui.screen, ConfirmQuitModal)
+                assert len(tui.screen_stack) == 2
+
+                # 2. 弹窗已打开时再按 q：不叠加多个弹窗
+                await pilot.press("q")
+                await pilot.pause(0.05)
+                assert len(tui.screen_stack) == 2
+
+                # 3. 按 Esc 取消退出：关闭弹窗，后台任务继续正常完成
+                await pilot.press("escape")
+                await pilot.pause(0.1)
+                assert not isinstance(tui.screen, ConfirmQuitModal)
+                assert tui.is_running
+                gate.set()
+                await tui.workers.wait_for_complete()
+                await pilot.pause(0.1)
+                assert dl_btn.disabled is False
+
+                # 4. 还原日志区后再次启动阻塞任务并按 Ctrl+Q：弹窗后点击“确认退出”真正退出
+                await pilot.press("l")
+                gate.clear()
+                started.clear()
+                await pilot.click("#btn-dl-run")
+                await pilot.pause(0.1)
+                assert started.is_set()
+                await pilot.press("ctrl+q")
+                await pilot.pause(0.1)
+                assert isinstance(tui.screen, ConfirmQuitModal)
+                await pilot.click("#btn-quit-confirm")
+                await pilot.pause(0.1)
+                assert not tui.is_running
+        finally:
+            gate.set()
+
+    asyncio.run(_run())
+    ctx.api.close()
 
 
 def test_cli_routes_no_args_and_tui_subcommand() -> None:
