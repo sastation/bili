@@ -242,46 +242,96 @@ def write_audio_tags(
     album: str = "",
     bvid: str = "",
     cover_bytes: bytes | None = None,
+    clean: bool = False,
 ) -> None:
-    """使用 mutagen 为 MP3（ID3v2.4）或 M4A（MP4 atoms）写入标签与封面。"""
+    """使用 mutagen 为 MP3（ID3v2.3 / UTF-16）或 M4A（MP4 atoms）写入标签。
+
+    当 clean=True 时，仅保留 TIT2（歌曲名）、TPE1（歌手名）和隐藏 TXXX:BVID，
+    清除原有专辑/封面等冗余字段（若未传 bvid，则自动保留文件原有的 BVID）。
+    """
     ext = audio_path.suffix.lower()
     if ext == ".mp3":
-        try:
-            tags = ID3(audio_path)
-        except ID3NoHeaderError:
+        effective_bvid = bvid or (read_audio_bvid(audio_path) or "" if clean else "")
+        if clean:
             tags = ID3()
+        else:
+            try:
+                tags = ID3(audio_path)
+            except ID3NoHeaderError:
+                tags = ID3()
         if title:
-            tags.setall("TIT2", [TIT2(encoding=3, text=title)])
+            tags.setall("TIT2", [TIT2(encoding=1, text=title)])
         if artist:
-            tags.setall("TPE1", [TPE1(encoding=3, text=artist)])
-        if album:
-            tags.setall("TALB", [TALB(encoding=3, text=album)])
-        if bvid:
-            tags.setall("TXXX:BVID", [TXXX(encoding=3, desc="BVID", text=bvid)])
-        if cover_bytes:
+            tags.setall("TPE1", [TPE1(encoding=1, text=artist)])
+        if not clean and album:
+            tags.setall("TALB", [TALB(encoding=1, text=album)])
+        if effective_bvid:
+            tags.setall("TXXX:BVID", [TXXX(encoding=1, desc="BVID", text=effective_bvid)])
+        if not clean and cover_bytes:
             mime, _ = _detect_image_mime(cover_bytes)
             tags.setall(
                 "APIC",
-                [APIC(encoding=3, mime=mime, type=3, desc="Cover", data=cover_bytes)],
+                [APIC(encoding=1, mime=mime, type=3, desc="Cover", data=cover_bytes)],
             )
-        tags.save(audio_path, v2_version=4)
+        tags.save(audio_path, v2_version=3)
     elif ext == ".m4a":
+        effective_bvid = bvid or (read_audio_bvid(audio_path) or "" if clean else "")
         mp4 = MP4(audio_path)
         if mp4.tags is None:
             mp4.add_tags()
         assert mp4.tags is not None
+        if clean:
+            mp4.tags.clear()
         if title:
             mp4.tags["\xa9nam"] = [title]
         if artist:
             mp4.tags["\xa9ART"] = [artist]
-        if album:
+        if not clean and album:
             mp4.tags["\xa9alb"] = [album]
-        if bvid:
-            mp4.tags["----:com.bili:bvid"] = [bvid.encode("utf-8")]
-        if cover_bytes:
+        if effective_bvid:
+            mp4.tags["----:com.bili:bvid"] = [effective_bvid.encode("utf-8")]
+        if not clean and cover_bytes:
             _, img_fmt = _detect_image_mime(cover_bytes)
             mp4.tags["covr"] = [MP4Cover(cover_bytes, imageformat=img_fmt)]
         mp4.save()
+
+
+def read_audio_tags(audio_path: Path) -> tuple[str, str, str]:
+    """读取 MP3 / M4A 当前的 (title, artist, bvid)；缺失或异常时返回空串。"""
+    ext = audio_path.suffix.lower()
+    title = ""
+    artist = ""
+    bvid = ""
+    try:
+        if ext == ".mp3":
+            tags = ID3(audio_path)
+            tit2 = tags.getall("TIT2")
+            if tit2 and tit2[0].text:
+                title = str(tit2[0].text[0]).strip()
+            tpe1 = tags.getall("TPE1")
+            if tpe1 and tpe1[0].text:
+                artist = str(tpe1[0].text[0]).strip()
+            for frame in tags.getall("TXXX"):
+                if frame.desc == "BVID" and frame.text:
+                    value = str(frame.text[0]).strip()
+                    if value:
+                        bvid = value
+                        break
+        elif ext == ".m4a":
+            mp4 = MP4(audio_path)
+            if mp4.tags is not None:
+                nam = mp4.tags.get("\xa9nam")
+                if nam:
+                    title = str(nam[0]).strip()
+                art = mp4.tags.get("\xa9ART")
+                if art:
+                    artist = str(art[0]).strip()
+                raw_vals = mp4.tags.get("----:com.bili:bvid")
+                if raw_vals:
+                    bvid = bytes(raw_vals[0]).decode("utf-8", errors="ignore").strip()
+    except Exception:
+        return "", "", ""
+    return title, artist, bvid
 
 
 def read_audio_bvid(audio_path: Path) -> str | None:
@@ -363,21 +413,21 @@ class AudioService:
     def _apply_tags_and_cover(
         self, audio_path: Path, item: MediaItem | None, detail: VideoDetail | None
     ) -> None:
-        if not (self.config.audio.embed_metadata or self.config.audio.embed_cover):
+        if not self.config.audio.embed_metadata:
             return
-        title = (detail.title if detail else "") or (item.title if item else audio_path.stem)
+        title = (
+            (item.part_title if item and item.part_title else "")
+            or (detail.title if detail else "")
+            or (item.title if item else audio_path.stem)
+        )
         artist = (detail.uploader if detail else "") or (item.uploader if item else "")
-        album = (item.source_fav_name if item else "") or "Bilibili"
         bvid = (detail.bvid if detail else "") or (item.bvid if item else "")
-        cover_url = (detail.cover_url if detail else "") or (item.cover_url if item else "")
-        cover_bytes = self._fetch_cover(cover_url)
         write_audio_tags(
             audio_path,
-            title=title if self.config.audio.embed_metadata else "",
-            artist=artist if self.config.audio.embed_metadata else "",
-            album=album if self.config.audio.embed_metadata else "",
-            bvid=bvid if self.config.audio.embed_metadata else "",
-            cover_bytes=cover_bytes,
+            title=title,
+            artist=artist,
+            bvid=bvid,
+            clean=True,
         )
 
     def process_from_hook(

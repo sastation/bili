@@ -11,6 +11,7 @@ from bili.config import AppConfig
 from bili.danmaku import DanmakuService
 from bili.db import MediaDatabase
 from bili.downloader import Downloader
+from bili.tagger import TagService
 
 
 @dataclass(slots=True)
@@ -24,6 +25,7 @@ class AppContext:
     downloader: Downloader
     audio: AudioService
     danmaku: DanmakuService
+    tagger: TagService
     owns_resources: bool = False
 
     @classmethod
@@ -33,6 +35,7 @@ class AppContext:
         auth = AuthManager(config, api)
         audio = AudioService(config, db, api)
         danmaku = DanmakuService(config, db, api, auth)
+        tagger = TagService(config, db)
         downloader = Downloader(
             config,
             db,
@@ -51,6 +54,7 @@ class AppContext:
             downloader=downloader,
             audio=audio,
             danmaku=danmaku,
+            tagger=tagger,
             owns_resources=True,
         )
 

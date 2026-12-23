@@ -37,7 +37,7 @@ from bili.migration import (
     plan_claim_existing,
     plan_relink_paths,
 )
-from bili.models import BiliError, ClaimPlan, ProgressEvent, RelinkPlan, RenamePlan
+from bili.models import BiliError, ClaimPlan, ProgressEvent, RelinkPlan, RenamePlan, TagPlan
 from bili.tui.context import AppContext
 
 MENU_ITEMS: list[tuple[str, str]] = [
@@ -61,6 +61,8 @@ ASYNC_BUTTON_IDS: tuple[str, ...] = (
     "btn-audio-extract",
     "btn-audio-rename-preview",
     "btn-audio-rename-apply",
+    "btn-audio-tag-preview",
+    "btn-audio-tag-apply",
     "btn-dm-fetch",
     "btn-lib-relink-preview",
     "btn-mig-claim-preview",
@@ -222,6 +224,7 @@ class BiliApp(App[None]):
         super().__init__()
         self.ctx = context
         self._last_rename_plan: RenamePlan | None = None
+        self._last_tag_plan: TagPlan | None = None
         self._last_claim_plan: ClaimPlan | None = None
         self._last_relink_plan: RelinkPlan | None = None
         self._busy_task: str | None = None
@@ -420,9 +423,15 @@ class BiliApp(App[None]):
                 classes="form-row",
             ),
             Horizontal(
+                Checkbox("标签仅本地不联网 (--offline)", value=False, id="audio-tag-offline"),
+                classes="chk-row",
+            ),
+            Horizontal(
                 Button("提取缺失音频", id="btn-audio-extract", variant="primary"),
                 Button("预览重命名", id="btn-audio-rename-preview"),
                 Button("确认执行重命名", id="btn-audio-rename-apply", variant="warning"),
+                Button("预览音频标签", id="btn-audio-tag-preview", variant="primary"),
+                Button("确认写入标签", id="btn-audio-tag-apply", variant="warning"),
                 classes="btn-row",
             ),
             DataTable(id="audio-rename-table"),
@@ -689,6 +698,17 @@ class BiliApp(App[None]):
         elif bid == "btn-audio-rename-apply":
             if self._begin_task("执行音频重命名"):
                 self._worker_audio_rename_apply()
+        elif bid == "btn-audio-tag-preview":
+            dir_raw = self.query_one("#audio-dir", Input).value.strip()
+            offline = self.query_one("#audio-tag-offline", Checkbox).value
+            if self._begin_task("预览音频标签", expand_log=True):
+                self._worker_audio_tag_preview(dir_raw, offline)
+        elif bid == "btn-audio-tag-apply":
+            if not self._last_tag_plan:
+                self.log_msg("warning", "请先点击“预览音频标签”并核对识别结果。")
+                return
+            if self._begin_task("写入音频标签", expand_log=True):
+                self._worker_audio_tag_apply()
         elif bid == "btn-dm-fetch":
             target = self.query_one("#dm-target", Input).value.strip()
             page_raw = self.query_one("#dm-page", Input).value.strip() or "1"
@@ -1015,7 +1035,8 @@ class BiliApp(App[None]):
 
             def _update() -> None:
                 tbl = self.query_one("#audio-rename-table", DataTable)
-                tbl.clear()
+                tbl.clear(columns=True)
+                tbl.add_columns("状态", "原路径", "新路径", "说明")
                 for e in plan.entries:
                     tbl.add_row(e.status, e.old_rel_path, e.new_rel_path, e.reason)
                 ok = sum(1 for e in plan.entries if e.status == "ok")
@@ -1044,6 +1065,70 @@ class BiliApp(App[None]):
             )
         except BiliError as exc:
             self.call_from_thread(self.log_msg, "error", f"重命名执行失败：{exc}")
+        finally:
+            self.call_from_thread(self._end_task, task_name)
+
+    @work(thread=True)
+    def _worker_audio_tag_preview(self, dir_raw: str, offline: bool) -> None:
+        task_name = "预览音频标签"
+        try:
+            target_dir = Path(dir_raw) if dir_raw else None
+            plan = self.ctx.tagger.plan_tags(
+                target_dir=target_dir,
+                offline=offline,
+                on_progress=self._emit_from_worker,
+            )
+            self._last_tag_plan = plan
+
+            def _update() -> None:
+                tbl = self.query_one("#audio-rename-table", DataTable)
+                tbl.clear(columns=True)
+                tbl.add_columns("状态", "文件", "当前标签", "识别歌名", "识别歌手", "来源/说明")
+                for e in plan.entries:
+                    cur = f"{e.current_title or '-'} / {e.current_artist or '-'}"
+                    src_desc = f"{e.source}: {e.reason}" if e.source else e.reason
+                    tbl.add_row(
+                        e.status,
+                        e.rel_path,
+                        cur,
+                        e.new_title or "-",
+                        e.new_artist or "-",
+                        src_desc,
+                    )
+                matched = sum(1 for e in plan.entries if e.status == "matched")
+                unchanged = sum(1 for e in plan.entries if e.status == "unchanged")
+                unmatched = sum(1 for e in plan.entries if e.status == "unmatched")
+                self.log_msg(
+                    "info",
+                    f"标签预览完成：扫描 {plan.scanned}，待写入 {matched}，"
+                    f"已一致 {unchanged}，未匹配 {unmatched}；核对后点击“确认写入标签”。",
+                )
+
+            self.call_from_thread(_update)
+        except BiliError as exc:
+            self.call_from_thread(self.log_msg, "error", f"标签预览失败：{exc}")
+        finally:
+            self.call_from_thread(self._end_task, task_name)
+
+    @work(thread=True)
+    def _worker_audio_tag_apply(self) -> None:
+        task_name = "写入音频标签"
+        try:
+            plan = self._last_tag_plan
+            if not plan:
+                self.call_from_thread(self.log_msg, "warning", "请先点击“预览音频标签”。")
+                return
+            updated, failed = self.ctx.tagger.apply_tags(
+                plan, on_progress=self._emit_from_worker
+            )
+            self._last_tag_plan = None
+            self.call_from_thread(
+                self.log_msg,
+                "success",
+                f"标签写入完成（ID3v2.3）：成功 {updated}，失败 {failed}",
+            )
+        except BiliError as exc:
+            self.call_from_thread(self.log_msg, "error", f"标签写入失败：{exc}")
         finally:
             self.call_from_thread(self._end_task, task_name)
 

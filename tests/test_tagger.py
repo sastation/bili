@@ -1,0 +1,315 @@
+"""音频标签智能识别引擎测试（Vsinger 规则 + 网易云/iTunes Mock + 真实 MP3 ID3v2.3）。"""
+
+from __future__ import annotations
+
+import base64
+import shutil
+import subprocess
+from pathlib import Path
+
+import httpx
+import pytest
+from mutagen.id3 import ID3
+from typer.testing import CliRunner
+
+from bili.audio import read_audio_tags, write_audio_tags
+from bili.cli import app
+from bili.config import AppConfig
+from bili.db import MediaDatabase
+from bili.tagger import MusicLookupClient, TagService, parse_local_hint, resolve_file_tag
+
+TINY_PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+)
+
+
+def _make_sample_mp3(dest: Path) -> Path:
+    ffmpeg = shutil.which("ffmpeg")
+    assert ffmpeg is not None
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.run(
+        [
+            ffmpeg,
+            "-hide_banner",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=1.0",
+            "-c:a",
+            "libmp3lame",
+            "-q:a",
+            "4",
+            str(dest),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    return dest
+
+
+def _mock_lookup(
+    netease_map: dict[str, list[dict]],
+    itunes_map: dict[str, list[dict]] | None = None,
+) -> MusicLookupClient:
+    itunes_data = itunes_map or {}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if "music.163.com" in request.url.host:
+            q = request.url.params.get("s", "")
+            songs = netease_map.get(q)
+            if songs is None:
+                # 兜底按关键词包含匹配
+                for k, v in netease_map.items():
+                    if k and k in q:
+                        songs = v
+                        break
+            return httpx.Response(200, json={"result": {"songs": songs or []}})
+        if "itunes.apple.com" in request.url.host:
+            q = request.url.params.get("term", "")
+            results = itunes_data.get(q)
+            if results is None:
+                for k, v in itunes_data.items():
+                    if k and k in q:
+                        results = v
+                        break
+            return httpx.Response(200, json={"results": results or []})
+        return httpx.Response(404)
+
+    client = httpx.Client(transport=httpx.MockTransport(_handler))
+    return MusicLookupClient(client=client, min_interval_sec=0)
+
+
+def test_parse_local_hint_vsinger_and_pop() -> None:
+    h1 = parse_local_hint("【洛天依原创】权御天下【ilem】")
+    assert h1.virtual_singers == ("洛天依",)
+    assert h1.song_hint == "权御天下"
+
+    h2 = parse_local_hint("01. 洛天依&言和 - 普通DISCO (4K修复)")
+    assert h2.virtual_singers == ("洛天依", "言和")
+    assert h2.song_hint == "普通DISCO"
+
+    # 合集子目录场景：主文件名无歌姬名，从父目录继承
+    h3 = parse_local_hint("02. 霜雪千年", parent_name="【洛天依】精选合集")
+    assert h3.virtual_singers == ("洛天依",)
+    assert h3.song_hint == "霜雪千年"
+
+    # 流行歌 A - B（保留 pair 给联网校验）
+    h4 = parse_local_hint("晴天 - 周杰伦 [Hi-Res]")
+    assert h4.virtual_singers == ()
+    assert h4.pair == ("晴天", "周杰伦")
+
+    # 4 位年份不被当作序号截断
+    h5 = parse_local_hint("1973 - James Blunt")
+    assert h5.pair == ("1973", "James Blunt")
+
+
+def test_resolve_vsinger_rules_and_online_fallback() -> None:
+    lookup = _mock_lookup(
+        {
+            "权御天下": [{"name": "权御天下", "artists": [{"name": "洛天依"}]}],
+            "普通DISCO": [
+                {"name": "普通DISCO (伴奏)", "artists": [{"name": "洛天依"}]},
+                {"name": "普通DISCO", "artists": [{"name": "洛天依"}, {"name": "言和"}]},
+            ],
+            "达拉崩吧": [
+                {
+                    "name": "达拉崩吧",
+                    "artists": [{"name": "洛天依"}, {"name": "言和"}, {"name": "ilem"}],
+                }
+            ],
+        }
+    )
+    try:
+        # 1. 本地识别单歌姬 + 轻查网易云校验
+        e1 = resolve_file_tag(
+            rel_path="audio/【洛天依原创】权御天下【ilem】.mp3",
+            primary_name="【洛天依原创】权御天下【ilem】",
+            lookup=lookup,
+        )
+        assert e1.status == "matched"
+        assert e1.new_title == "权御天下"
+        assert e1.new_artist == "洛天依"
+        assert e1.source == "Vsinger+网易云"
+
+        # 2. 本地无歌姬名（纯歌名），经网易云兜底认出多歌姬并剔除 P 主名
+        e2 = resolve_file_tag(
+            rel_path="audio/达拉崩吧.mp3",
+            primary_name="达拉崩吧",
+            lookup=lookup,
+        )
+        assert e2.status == "matched"
+        assert e2.new_title == "达拉崩吧"
+        assert e2.new_artist == "洛天依 / 言和"
+        assert e2.source == "网易云(歌姬)"
+
+        # 3. 离线模式：明确含歌姬名仍可本地提取
+        e3 = resolve_file_tag(
+            rel_path="audio/洛天依 - 霜雪千年.mp3",
+            primary_name="洛天依 - 霜雪千年",
+            offline=True,
+        )
+        assert e3.status == "matched"
+        assert e3.new_title == "霜雪千年"
+        assert e3.new_artist == "洛天依"
+        assert e3.source == "Vsinger规则"
+    finally:
+        lookup.close()
+
+
+def test_resolve_pop_reversed_order_itunes_fallback_and_unmatched() -> None:
+    lookup = _mock_lookup(
+        netease_map={
+            "晴天 周杰伦": [
+                {"name": "晴天 (DJ版)", "artists": [{"name": "周杰伦"}]},
+                {"name": "晴天", "artists": [{"name": "周杰伦"}]},
+            ],
+            "后来": [
+                {"name": "后来 (伴奏)", "artists": [{"name": "刘若英"}]},
+                {"name": "后来", "artists": [{"name": "刘若英"}]},
+            ],
+            "完全不存在的曲子xyz": [],
+        },
+        itunes_map={
+            "周杰伦 七里香": [{"trackName": "七里香", "artistName": "周杰伦"}],
+        },
+    )
+    try:
+        # 1. 写反顺序 `歌名 - 歌手` 自动纠正并过滤 DJ 版
+        e1 = resolve_file_tag(
+            rel_path="audio/晴天 - 周杰伦.mp3",
+            primary_name="晴天 - 周杰伦",
+            lookup=lookup,
+        )
+        assert e1.status == "matched"
+        assert e1.new_title == "晴天"
+        assert e1.new_artist == "周杰伦"
+        assert e1.source == "网易云"
+
+        # 2. 网易云无结果时降级 iTunes
+        e2 = resolve_file_tag(
+            rel_path="audio/周杰伦 - 七里香.mp3",
+            primary_name="周杰伦 - 七里香",
+            lookup=lookup,
+        )
+        assert e2.status == "matched"
+        assert e2.new_title == "七里香"
+        assert e2.new_artist == "周杰伦"
+        assert e2.source == "iTunes"
+
+        # 3. 仅歌名补全原唱歌手并过滤伴奏
+        e3 = resolve_file_tag(
+            rel_path="audio/后来.mp3",
+            primary_name="后来",
+            lookup=lookup,
+        )
+        assert e3.status == "matched"
+        assert e3.new_title == "后来"
+        assert e3.new_artist == "刘若英"
+
+        # 4. 无高置信度结果时返回 unmatched，不乱覆盖
+        e4 = resolve_file_tag(
+            rel_path="audio/完全不存在的曲子xyz.mp3",
+            primary_name="完全不存在的曲子xyz",
+            lookup=lookup,
+        )
+        assert e4.status == "unmatched"
+
+        # 5. 离线模式下 `A - B` 无法确定方向，标为 unmatched
+        e5 = resolve_file_tag(
+            rel_path="audio/晴天 - 周杰伦.mp3",
+            primary_name="晴天 - 周杰伦",
+            offline=True,
+        )
+        assert e5.status == "unmatched"
+    finally:
+        lookup.close()
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="需要 ffmpeg")
+def test_tag_service_e2e_cleans_to_id3v23_and_preserves_bvid(
+    app_config: AppConfig, db: MediaDatabase
+) -> None:
+    mp3 = _make_sample_mp3(app_config.audio_path / "经典歌曲" / "晴天 - 周杰伦.mp3")
+    # 预写入含专辑、封面与 BVID 的完整旧标签
+    write_audio_tags(
+        mp3,
+        title="旧视频合集标题",
+        artist="搬运UP主",
+        album="旧专辑",
+        bvid="BV1keepBvid12",
+        cover_bytes=TINY_PNG,
+        clean=False,
+    )
+    old_id3 = ID3(mp3)
+    assert len(old_id3.getall("TALB")) == 1
+    assert len(old_id3.getall("APIC")) == 1
+
+    lookup = _mock_lookup(
+        {"晴天 周杰伦": [{"name": "晴天", "artists": [{"name": "周杰伦"}]}]}
+    )
+    try:
+        svc = TagService(app_config, db, lookup_client=lookup)
+        # 1. 预览不改盘
+        plan = svc.plan_tags()
+        assert plan.scanned == 1
+        assert plan.entries[0].status == "matched"
+        assert plan.entries[0].new_title == "晴天"
+        assert plan.entries[0].new_artist == "周杰伦"
+        cur_t, cur_a, cur_b = read_audio_tags(mp3)
+        assert cur_t == "旧视频合集标题"
+        assert cur_a == "搬运UP主"
+        assert cur_b == "BV1keepBvid12"
+
+        # 2. 确认写入后变为精简 ID3v2.3：仅 TIT2 + TPE1 + 保留 TXXX:BVID，无 TALB / APIC
+        updated, failed = svc.apply_tags(plan)
+        assert (updated, failed) == (1, 0)
+        new_id3 = ID3(mp3)
+        assert new_id3.version == (2, 3, 0)
+        assert str(new_id3["TIT2"]) == "晴天"
+        assert str(new_id3["TPE1"]) == "周杰伦"
+        assert str(new_id3["TXXX:BVID"]) == "BV1keepBvid12"
+        assert new_id3.getall("TALB") == []
+        assert new_id3.getall("APIC") == []
+
+        # 3. 再次预览自动识别为 unchanged（幂等）
+        plan2 = svc.plan_tags()
+        assert plan2.entries[0].status == "unchanged"
+    finally:
+        lookup.close()
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="需要 ffmpeg")
+def test_cli_audio_tag_offline_preview_and_apply(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "config.toml"
+    storage = tmp_path / "store"
+    audio_dir = storage / "audio"
+    mp3 = _make_sample_mp3(audio_dir / "【洛天依】《星夜》.mp3")
+    cfg_path.write_text(
+        f'[storage]\nroot = "{storage}"\n',
+        encoding="utf-8",
+    )
+
+    runner = CliRunner()
+    # 预览不改盘
+    r1 = runner.invoke(
+        app,
+        ["-c", str(cfg_path), "audio", "tag", "--dir", str(audio_dir), "--offline"],
+    )
+    assert r1.exit_code == 0, r1.output
+    assert "星夜" in r1.output
+    assert "洛天依" in r1.output
+    assert read_audio_tags(mp3) == ("", "", "")
+
+    # 确认写入
+    r2 = runner.invoke(
+        app,
+        ["-c", str(cfg_path), "audio", "tag", "--dir", str(audio_dir), "--offline", "--apply"],
+    )
+    assert r2.exit_code == 0, r2.output
+    assert "成功 1" in r2.output
+    t, a, _ = read_audio_tags(mp3)
+    assert (t, a) == ("星夜", "洛天依")
+    assert ID3(mp3).version == (2, 3, 0)

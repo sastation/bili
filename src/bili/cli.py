@@ -28,6 +28,7 @@ from bili.migration import (
     plan_relink_paths,
 )
 from bili.models import BiliError, DownloadSummary, ProgressEvent
+from bili.tagger import TagService
 
 app = typer.Typer(
     name="bili",
@@ -385,6 +386,65 @@ def cmd_audio_rename(
         else:
             console.print(
                 f"[yellow]预览模式未改动磁盘：[/yellow]可重命名 {ok_count} 个，确认后请加 --apply。"
+            )
+
+
+@audio_app.command("tag")
+def cmd_audio_tag(
+    ctx: typer.Context,
+    target_dir: Annotated[Path | None, typer.Option("--dir", help="指定待补标签音频目录")] = None,
+    offline: Annotated[
+        bool, typer.Option("--offline", help="仅使用本地规则，不联网查验")
+    ] = False,
+    force: Annotated[
+        bool, typer.Option("--force", help="即使当前歌名/歌手已一致也重写精简 ID3v2.3 标签")
+    ] = False,
+    apply: Annotated[
+        bool, typer.Option("--apply", help="确认写入精简 ID3v2.3 标签（默认仅预览）")
+    ] = False,
+) -> None:
+    """智能识别歌名与歌手，预览或写入精简 ID3v2.3 标签（保留隐藏 BVID）。"""
+    cfg = _load_app_config(ctx)
+    with MediaDatabase(cfg.db_path) as db:
+        svc = TagService(cfg, db)
+        plan = svc.plan_tags(
+            target_dir=target_dir,
+            offline=offline,
+            force=force,
+            on_progress=_print_progress,
+        )
+        table = Table(title="音频标签识别预览（ID3v2.3：仅歌名 + 歌手 + 隐藏 BVID）")
+        table.add_column("状态")
+        table.add_column("文件")
+        table.add_column("当前标签")
+        table.add_column("识别歌名")
+        table.add_column("识别歌手")
+        table.add_column("来源 / 说明")
+        for e in plan.entries:
+            cur = f"{e.current_title or '-'} / {e.current_artist or '-'}"
+            src_desc = f"{e.source}: {e.reason}" if e.source else e.reason
+            table.add_row(
+                e.status,
+                e.rel_path,
+                cur,
+                e.new_title or "-",
+                e.new_artist or "-",
+                src_desc,
+            )
+        console.print(table)
+        matched = sum(1 for e in plan.entries if e.status == "matched")
+        unchanged = sum(1 for e in plan.entries if e.status == "unchanged")
+        unmatched = sum(1 for e in plan.entries if e.status == "unmatched")
+        console.print(
+            f"统计：扫描 {plan.scanned}，待写入 {matched}，"
+            f"已一致 {unchanged}，未匹配 {unmatched}"
+        )
+        if apply:
+            updated, failed = svc.apply_tags(plan, force=force, on_progress=_print_progress)
+            console.print(f"[green]写入完成：[/green]成功 {updated}，失败 {failed}")
+        else:
+            console.print(
+                f"[yellow]预览模式未改动磁盘：[/yellow]待写入 {matched} 个，确认后请加 --apply。"
             )
 
 

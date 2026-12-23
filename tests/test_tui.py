@@ -19,6 +19,7 @@ from bili.config import AppConfig, NetworkConfig
 from bili.danmaku import DanmakuService
 from bili.db import MediaDatabase
 from bili.downloader import Downloader
+from bili.tagger import TagService
 from bili.tui.app import BiliApp
 from bili.tui.context import AppContext
 
@@ -30,6 +31,7 @@ def _make_ctx(app_config: AppConfig, db: MediaDatabase) -> AppContext:
     auth = AuthManager(app_config, api)
     audio = AudioService(app_config, db, api)
     danmaku = DanmakuService(app_config, db, api, auth)
+    tagger = TagService(app_config, db)
     dl = Downloader(app_config, db, api, auth)
     return AppContext(
         config=app_config,
@@ -39,6 +41,7 @@ def _make_ctx(app_config: AppConfig, db: MediaDatabase) -> AppContext:
         downloader=dl,
         audio=audio,
         danmaku=danmaku,
+        tagger=tagger,
         owns_resources=False,
     )
 
@@ -102,7 +105,7 @@ def test_tui_navigation_and_core_workflows(app_config: AppConfig, db: MediaDatab
             await pilot.pause(0.1)
             assert db.get_item("BV1tuiMissing", 1) is None
 
-            # 切换至音频面板执行重命名预览
+            # 切换至音频面板执行重命名预览与标签预览/写入流程
             await pilot.press("4")
             assert switcher.current == "panel-audio"
             await pilot.click("#btn-audio-rename-preview")
@@ -110,6 +113,25 @@ def test_tui_navigation_and_core_workflows(app_config: AppConfig, db: MediaDatab
             await pilot.pause(0.1)
             rename_table = tui.query_one("#audio-rename-table", DataTable)
             assert rename_table.row_count == 2
+
+            # 未先预览标签直接点击“确认写入标签”应被拦截
+            assert tui._last_tag_plan is None
+            await pilot.click("#btn-audio-tag-apply")
+            await pilot.pause(0.1)
+            assert tui._busy_task is None
+
+            # 勾选“仅本地不联网”后预览标签（表格动态切为标签列）
+            tui.query_one("#audio-tag-offline", Checkbox).value = True
+            await pilot.click("#btn-audio-tag-preview")
+            await tui.workers.wait_for_complete()
+            await pilot.pause(0.1)
+            assert tui._last_tag_plan is not None
+            assert rename_table.row_count == 2
+            await pilot.press("l")
+            await pilot.click("#btn-audio-tag-apply")
+            await tui.workers.wait_for_complete()
+            await pilot.pause(0.1)
+            assert tui._last_tag_plan is None
 
             # 切换至配置面板检查总览信息
             await pilot.press("8")

@@ -90,10 +90,21 @@ def test_real_ffmpeg_2pass_loudnorm_mp3_and_lossless_m4a_with_tags(tmp_path: Pat
         cover_bytes=TINY_PNG,
     )
     id3 = ID3(mp3_out)
+    assert id3.version == (2, 3, 0)
     assert str(id3["TIT2"]) == "测试歌名"
     assert str(id3["TPE1"]) == "洛天依"
     assert str(id3["TXXX:BVID"]) == "BV1test12345"
     assert len(id3.getall("APIC")) == 1
+
+    # clean=True 应清除专辑与封面，同时自动保留原有隐藏 BVID 并保持 ID3v2.3
+    write_audio_tags(mp3_out, title="纯净歌名", artist="洛天依", clean=True)
+    clean_id3 = ID3(mp3_out)
+    assert clean_id3.version == (2, 3, 0)
+    assert str(clean_id3["TIT2"]) == "纯净歌名"
+    assert str(clean_id3["TPE1"]) == "洛天依"
+    assert str(clean_id3["TXXX:BVID"]) == "BV1test12345"
+    assert clean_id3.getall("TALB") == []
+    assert clean_id3.getall("APIC") == []
 
     # 2. M4A 零重编码无损封装 + 标签与封面
     m4a_out = tmp_path / "out.m4a"
@@ -211,4 +222,11 @@ def test_audio_mirrors_multipart_subdir_for_extract_and_hook(
     )
     svc.process_from_hook("BV1mpHook0003", 1, tmp_src, detail)
     assert not tmp_src.exists()
+    out_hook = app_config.audio_path / "Ai" / "经典合集" / "约定.m4a"
     assert db.get_item("BV1mpHook0003", 1).audio_rel_path == "audio/Ai/经典合集/约定.m4a"  # type: ignore[union-attr]
+    # 多分 P 初始标签应优先使用分 P 名作为标题，且不写专辑/封面
+    hook_mp4 = MP4(out_hook)
+    assert hook_mp4.tags is not None
+    assert hook_mp4.tags["\xa9nam"] == ["约定"]
+    assert "\xa9alb" not in hook_mp4.tags
+    assert "covr" not in hook_mp4.tags

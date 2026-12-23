@@ -1,0 +1,962 @@
+"""音频标签智能识别引擎：Vsinger 规则优先 + 网易云/iTunes 联网查验。"""
+
+from __future__ import annotations
+
+import difflib
+import re
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal
+
+import httpx
+
+from bili.audio import read_audio_tags, write_audio_tags
+from bili.config import AppConfig
+from bili.db import MediaDatabase
+from bili.models import ConfigError, ProgressCallback, ProgressEvent, TagEntry, TagPlan
+
+TAGGABLE_EXTS = {".mp3", ".m4a"}
+
+# Vsinger 与 B 站常见虚拟歌姬标准名（按出现顺序输出）
+VIRTUAL_SINGERS: tuple[str, ...] = (
+    "洛天依",
+    "言和",
+    "乐正绫",
+    "乐正龙牙",
+    "徵羽摩柯",
+    "墨清弦",
+    "星尘",
+    "海伊",
+    "诗岸",
+    "苍穹",
+    "赤羽",
+    "永夜Minus",
+    "心华",
+    "初音未来",
+    "镜音铃",
+    "镜音连",
+    "巡音流歌",
+    "重音Teto",
+)
+
+# 别名 -> 标准名（避免短英文词误伤普通流行歌）
+VIRTUAL_SINGER_ALIASES: tuple[tuple[str, str], ...] = (
+    ("luo tianyi", "洛天依"),
+    ("luotianyi", "洛天依"),
+    ("yanhe", "言和"),
+    ("yuezheng ling", "乐正绫"),
+    ("yuezhengling", "乐正绫"),
+    ("yuezheng longya", "乐正龙牙"),
+    ("zhiyu moke", "徵羽摩柯"),
+    ("mo qingxian", "墨清弦"),
+    ("stardust", "星尘"),
+    ("xinhua", "心华"),
+    ("hatsune miku", "初音未来"),
+    ("初音ミク", "初音未来"),
+    ("miku", "初音未来"),
+    ("镜音リン", "镜音铃"),
+    ("kagamine rin", "镜音铃"),
+    ("镜音レン", "镜音连"),
+    ("kagamine len", "镜音连"),
+    ("megurine luka", "巡音流歌"),
+    ("巡音ルカ", "巡音流歌"),
+    ("重音テト", "重音Teto"),
+    ("kasane teto", "重音Teto"),
+)
+
+_NOISE_KEYWORDS: tuple[str, ...] = (
+    "4k",
+    "8k",
+    "1080p",
+    "720p",
+    "60fps",
+    "hi-res",
+    "hires",
+    "flac",
+    "无损",
+    "高清",
+    "修复",
+    "超清",
+    "官方",
+    "official",
+    "mv",
+    "pv",
+    "pv付",
+    "完整版",
+    "纯享版",
+    "纯享",
+    "歌词版",
+    "动态歌词",
+    "字幕",
+    "原创",
+    "原创曲",
+    "翻唱",
+    "现场",
+    "live",
+    "演唱会",
+    "bgm",
+    "vocaloid",
+    "vsinger",
+    "synthv",
+    "sv",
+    "中文",
+    "神曲",
+    "殿堂",
+    "传说",
+    "合集",
+    "精选",
+    "高音质",
+    "音质",
+    "重制",
+    "hd",
+    "hq",
+    "audio",
+    "lyric",
+    "lyrics",
+    "ver",
+    "version",
+)
+
+_SPECIAL_VERSION_WORDS: tuple[str, ...] = (
+    "伴奏",
+    "instrumental",
+    "off vocal",
+    "ktv",
+    "karaoke",
+    "dj",
+    "remix",
+    "铃声",
+    "纯音乐",
+    "翻唱",
+    "cover",
+    "live",
+    "现场",
+)
+
+_LEADING_INDEX_RE = re.compile(
+    r"^(?:第\s*\d{1,3}\s*[pP期集话]|P\s*0*\d{1,3}|\d{1,3})(?:[\.\-_\s、:：]+)",
+    re.IGNORECASE,
+)
+_BRACKET_BLOCK_RE = re.compile(r"([\[【(（][^\]】)）]*[\]】)）])")
+_BOOK_TITLE_RE = re.compile(r"《([^《》]+)》")
+_DASH_SPLIT_RE = re.compile(r"\s*[-–—－]\s*")
+_NORM_STRIP_RE = re.compile(r"[\s\-–—－_·•'\"‘’“”`~!！?？,，.。:：;；/\\|()（）\[\]【】《》<>]+")
+_CONNECTOR_TRIM_RE = re.compile(
+    r"^[\s&＆、×xX/+＋,，:：\-–—－_]+|[\s&＆、×xX/+＋,，:：\-–—－_]+$"
+)
+_FEAT_NOISE_RE = re.compile(
+    r"(?:feat\.?|ft\.?|with|原创曲?|中文|v家|vocaloid|vsinger|synthv)", re.IGNORECASE
+)
+_TRAILING_NOISE_RE = re.compile(
+    r"\s*(?:official\s*(?:mv|pv|video|audio)|mv|pv|pv付|完整版|纯享版|歌词版|动态歌词|hi-?res|4k修复|4k|无损|高清版?)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _emit(
+    callback: ProgressCallback | None,
+    stage: str,
+    message: str,
+    *,
+    level: Literal["info", "warning", "error", "success"] = "info",
+    current: int | None = None,
+    total: int | None = None,
+) -> None:
+    if callback:
+        callback(
+            ProgressEvent(
+                stage=stage,
+                message=message,
+                level=level,
+                current=current,
+                total=total,
+            )
+        )
+
+
+def _norm(text: str) -> str:
+    return _NORM_STRIP_RE.sub("", text.lower())
+
+
+def _similarity(a: str, b: str) -> float:
+    na, nb = _norm(a), _norm(b)
+    if not na or not nb:
+        return 0.0
+    if na == nb:
+        return 1.0
+    return difflib.SequenceMatcher(None, na, nb).ratio()
+
+
+def _detect_singers_in_text(text: str) -> list[str]:
+    """在单段文本中按首次出现位置提取虚拟歌姬标准名。"""
+    if not text:
+        return []
+    hits: list[tuple[int, str]] = []
+    lower = text.lower()
+    for name in VIRTUAL_SINGERS:
+        idx = lower.find(name.lower())
+        if idx != -1:
+            hits.append((idx, name))
+    for alias, canonical in VIRTUAL_SINGER_ALIASES:
+        # 英文别名加词边界防止误伤普通单词
+        if alias.isascii():
+            match = re.search(rf"(?<![a-z0-9]){re.escape(alias)}(?![a-z0-9])", lower)
+            if match:
+                hits.append((match.start(), canonical))
+        else:
+            idx = lower.find(alias.lower())
+            if idx != -1:
+                hits.append((idx, canonical))
+    hits.sort(key=lambda pair: pair[0])
+    ordered: list[str] = []
+    for _, canonical in hits:
+        if canonical not in ordered:
+            ordered.append(canonical)
+    return ordered
+
+
+def detect_virtual_singers(*texts: str) -> list[str]:
+    """按优先级依次从文本中识别虚拟歌姬；主文本命中即返回。"""
+    for text in texts:
+        found = _detect_singers_in_text(text)
+        if found:
+            return found
+    return []
+
+
+def _extract_special_flags(text: str) -> bool:
+    lower = text.lower()
+    return any(word in lower for word in _SPECIAL_VERSION_WORDS)
+
+
+def _is_noise_bracket(inner: str) -> bool:
+    lower = inner.lower().strip()
+    if not lower:
+        return True
+    if any(kw in lower for kw in _NOISE_KEYWORDS):
+        return True
+    # 纯数字或分 P 标记
+    if re.fullmatch(r"p?\d{1,3}", lower):
+        return True
+    return False
+
+
+def _strip_singers_and_connectors(text: str) -> str:
+    """剔除文本中的虚拟歌姬名、别名和常见连接词，留出干净歌名。"""
+    cleaned = text
+    for name in sorted(VIRTUAL_SINGERS, key=len, reverse=True):
+        cleaned = re.sub(re.escape(name), " ", cleaned, flags=re.IGNORECASE)
+    for alias, _ in sorted(VIRTUAL_SINGER_ALIASES, key=lambda p: len(p[0]), reverse=True):
+        if alias.isascii():
+            cleaned = re.sub(
+                rf"(?<![a-z0-9]){re.escape(alias)}(?![a-z0-9])",
+                " ",
+                cleaned,
+                flags=re.IGNORECASE,
+            )
+        else:
+            cleaned = re.sub(re.escape(alias), " ", cleaned, flags=re.IGNORECASE)
+    cleaned = _FEAT_NOISE_RE.sub(" ", cleaned)
+    cleaned = _TRAILING_NOISE_RE.sub("", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    cleaned = _CONNECTOR_TRIM_RE.sub("", cleaned).strip()
+    return cleaned
+
+
+def _strip_noise_brackets(text: str, *, drop_all_trailing_bracket: bool = False) -> str:
+    """清理括号里的杂讯；命中虚拟歌姬时还会丢掉仅含歌姬/P主的方括号。"""
+    def _replace(match: re.Match[str]) -> str:
+        full = match.group(1)
+        inner = full[1:-1].strip()
+        if _is_noise_bracket(inner):
+            return " "
+        if _detect_singers_in_text(inner):
+            rem = _strip_singers_and_connectors(inner)
+            if not rem or _is_noise_bracket(rem):
+                return " "
+            # 形如【洛天依原创】 -> 保留剩余无效词则去掉
+            return " " if len(rem) <= 2 else f" {rem} "
+        return full
+
+    cleaned = _BRACKET_BLOCK_RE.sub(_replace, text)
+    if drop_all_trailing_bracket:
+        # 去掉末尾的 P 主署名括号，如 `权御天下【ilem】`
+        cleaned = re.sub(r"\s*[【\[][^】\]]{1,24}[】\]]\s*$", "", cleaned)
+    cleaned = _TRAILING_NOISE_RE.sub("", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned
+
+
+def _clean_song_token(text: str) -> str:
+    cleaned = _TRAILING_NOISE_RE.sub("", text).strip()
+    cleaned = _CONNECTOR_TRIM_RE.sub("", cleaned).strip()
+    return re.sub(r"\s+", " ", cleaned)
+
+
+@dataclass(slots=True)
+class ParsedHint:
+    """本地文件名与上下文解析得到的歌名/歌手线索。"""
+
+    raw_title: str
+    song_hint: str = ""
+    artist_hint: str = ""
+    pair: tuple[str, str] | None = None
+    virtual_singers: tuple[str, ...] = ()
+    wants_special_version: bool = False
+
+
+def parse_local_hint(
+    primary_name: str,
+    *,
+    parent_name: str = "",
+    db_title: str = "",
+) -> ParsedHint:
+    """清洗文件名/分 P 名，提取歌名、歌手候选、A-B 候选对及虚拟歌姬信息。"""
+    raw = primary_name.strip()
+    wants_special = _extract_special_flags(raw)
+
+    # 先去除前置序号（避免 01. 干扰，同时保留 1973 这类 4 位数字）
+    base = _LEADING_INDEX_RE.sub("", raw).strip()
+
+    # 虚拟歌姬优先从主文本检测，其次才看父目录 / 视频主标题
+    singers = detect_virtual_singers(base, db_title, parent_name)
+
+    # 1. 若含书名号《歌名》，优先提取歌名，并检查外侧歌手线索
+    book_match = _BOOK_TITLE_RE.search(base)
+    if book_match:
+        song = _clean_song_token(book_match.group(1))
+        outside = (base[: book_match.start()] + " " + base[book_match.end() :]).strip()
+        outside_clean = _strip_noise_brackets(outside, drop_all_trailing_bracket=bool(singers))
+        outside_clean = _CONNECTOR_TRIM_RE.sub("", outside_clean).strip()
+        if singers:
+            return ParsedHint(
+                raw_title=raw,
+                song_hint=song,
+                artist_hint=" / ".join(singers),
+                virtual_singers=tuple(singers),
+                wants_special_version=wants_special,
+            )
+        artist_clean = _clean_song_token(outside_clean)
+        if artist_clean and len(artist_clean) <= 24 and not _is_noise_bracket(artist_clean):
+            return ParsedHint(
+                raw_title=raw,
+                song_hint=song,
+                artist_hint=artist_clean,
+                wants_special_version=wants_special,
+            )
+        return ParsedHint(
+            raw_title=raw,
+            song_hint=song,
+            wants_special_version=wants_special,
+        )
+
+    # 2. 清理杂讯括号
+    cleaned = _strip_noise_brackets(base, drop_all_trailing_bracket=bool(singers))
+
+    # 3. 命中虚拟歌姬：以本地清洗为主，保留干净歌名
+    if singers:
+        # 若有 ` - ` 分隔，剔除只含歌姬名/杂讯的那一侧
+        parts = [p.strip() for p in _DASH_SPLIT_RE.split(cleaned) if p.strip()]
+        if len(parts) >= 2:
+            meaningful: list[str] = []
+            for p in parts:
+                rem = _strip_singers_and_connectors(p)
+                if rem and not _is_noise_bracket(rem):
+                    meaningful.append(rem)
+            song_candidate = meaningful[0] if meaningful else _strip_singers_and_connectors(cleaned)
+        else:
+            song_candidate = _strip_singers_and_connectors(cleaned)
+        song_candidate = _clean_song_token(song_candidate)
+        return ParsedHint(
+            raw_title=raw,
+            song_hint=song_candidate,
+            artist_hint=" / ".join(singers),
+            virtual_singers=tuple(singers),
+            wants_special_version=wants_special,
+        )
+
+    # 4. 流行歌：尝试按 ` - ` 拆分为 (left, right)，交由联网查验确定哪边是歌名/歌手
+    cleaned_no_brackets = re.sub(r"[【\[][^】\]]*[】\]]", " ", cleaned)
+    cleaned_no_brackets = re.sub(r"\s+", " ", cleaned_no_brackets).strip()
+    parts = [p.strip() for p in _DASH_SPLIT_RE.split(cleaned_no_brackets) if p.strip()]
+    if len(parts) == 2:
+        left, right = _clean_song_token(parts[0]), _clean_song_token(parts[1])
+        if left and right:
+            return ParsedHint(
+                raw_title=raw,
+                pair=(left, right),
+                wants_special_version=wants_special,
+            )
+
+    # 5. 仅剩单段文本作为歌名候选
+    song_only = _clean_song_token(cleaned_no_brackets)
+    # 去掉遗留空括号
+    song_only = re.sub(r"[()（）]\s*[)）]?", "", song_only).strip()
+    return ParsedHint(
+        raw_title=raw,
+        song_hint=song_only,
+        wants_special_version=wants_special,
+    )
+
+
+@dataclass(slots=True)
+class SongCandidate:
+    """联网曲库返回的歌曲候选。"""
+
+    title: str
+    artists: tuple[str, ...]
+    source: str  # 网易云 | iTunes
+
+    @property
+    def artist_display(self) -> str:
+        return " / ".join(a for a in self.artists if a)
+
+
+def _candidate_penalty(title: str, wants_special_version: bool) -> float:
+    if wants_special_version:
+        return 0.0
+    lower = title.lower()
+    if any(word in lower for word in _SPECIAL_VERSION_WORDS):
+        return 0.45
+    return 0.0
+
+
+def _clean_remote_title_for_vsinger(remote_title: str, local_song: str) -> str:
+    """若网易云标题干净且高度一致则返回规范拼写，否则保留本地歌名。"""
+    stripped = re.sub(r"\s*[（(][^）)]*[）)]\s*$", "", remote_title).strip()
+    if not stripped:
+        return local_song
+    if _similarity(stripped, local_song) >= 0.88:
+        return stripped
+    return local_song
+
+
+class MusicLookupClient:
+    """联网曲库查验客户端（网易云音乐公开搜索 + iTunes Search API 备源）。"""
+
+    NETEASE_URL = "https://music.163.com/api/search/get/web"
+    ITUNES_URL = "https://itunes.apple.com/search"
+
+    def __init__(
+        self,
+        *,
+        client: httpx.Client | None = None,
+        timeout_sec: float = 10.0,
+        min_interval_sec: float = 0.35,
+    ) -> None:
+        self._owns_client = client is None
+        self._client = client or httpx.Client(timeout=timeout_sec, follow_redirects=True)
+        self._timeout_sec = timeout_sec
+        self._min_interval_sec = min_interval_sec
+        self._last_req_ts = 0.0
+        self._cache: dict[tuple[str, str], list[SongCandidate]] = {}
+
+    def close(self) -> None:
+        if self._owns_client:
+            self._client.close()
+
+    def __enter__(self) -> MusicLookupClient:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def _throttle(self) -> None:
+        if self._min_interval_sec <= 0:
+            return
+        elapsed = time.monotonic() - self._last_req_ts
+        if elapsed < self._min_interval_sec:
+            time.sleep(self._min_interval_sec - elapsed)
+        self._last_req_ts = time.monotonic()
+
+    def search_netease(self, query: str, *, limit: int = 5) -> list[SongCandidate]:
+        q = query.strip()
+        if not q:
+            return []
+        key = ("netease", q.lower())
+        if key in self._cache:
+            return self._cache[key]
+        self._throttle()
+        try:
+            resp = self._client.get(
+                self.NETEASE_URL,
+                params={"s": q, "type": 1, "limit": limit, "offset": 0},
+                headers={
+                    "Referer": "https://music.163.com/",
+                    "User-Agent": (
+                        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                        "(KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+                    ),
+                },
+                timeout=self._timeout_sec,
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+        except Exception:
+            self._cache[key] = []
+            return []
+        songs = (payload.get("result") or {}).get("songs") or []
+        results: list[SongCandidate] = []
+        for s in songs:
+            if not isinstance(s, dict):
+                continue
+            name = str(s.get("name") or "").strip()
+            raw_artists = s.get("artists") or s.get("ar") or []
+            artists = tuple(
+                str(a.get("name") or "").strip()
+                for a in raw_artists
+                if isinstance(a, dict) and str(a.get("name") or "").strip()
+            )
+            if name and artists:
+                results.append(SongCandidate(title=name, artists=artists, source="网易云"))
+        self._cache[key] = results
+        return results
+
+    def search_itunes(self, query: str, *, limit: int = 5) -> list[SongCandidate]:
+        q = query.strip()
+        if not q:
+            return []
+        key = ("itunes", q.lower())
+        if key in self._cache:
+            return self._cache[key]
+        self._throttle()
+        try:
+            resp = self._client.get(
+                self.ITUNES_URL,
+                params={
+                    "term": q,
+                    "media": "music",
+                    "entity": "song",
+                    "country": "CN",
+                    "lang": "zh_cn",
+                    "limit": limit,
+                },
+                headers={
+                    "User-Agent": (
+                        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                        "(KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+                    )
+                },
+                timeout=self._timeout_sec,
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+        except Exception:
+            self._cache[key] = []
+            return []
+        items = payload.get("results") or []
+        results: list[SongCandidate] = []
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            name = str(it.get("trackName") or "").strip()
+            artist = str(it.get("artistName") or "").strip()
+            if name and artist:
+                results.append(SongCandidate(title=name, artists=(artist,), source="iTunes"))
+        self._cache[key] = results
+        return results
+
+
+def _extract_virtual_singers_from_artists(artists: tuple[str, ...]) -> list[str]:
+    found: list[str] = []
+    for artist in artists:
+        for singer in _detect_singers_in_text(artist):
+            if singer not in found:
+                found.append(singer)
+    return found
+
+
+def _score_pair_candidate(
+    cand: SongCandidate,
+    left: str,
+    right: str,
+    wants_special: bool,
+) -> float:
+    penalty = _candidate_penalty(cand.title, wants_special)
+    artist_text = cand.artist_display
+    # 方向 1：artist=left, title=right
+    t1 = _similarity(cand.title, right)
+    a1 = max([_similarity(a, left) for a in cand.artists] + [_similarity(artist_text, left)])
+    s1 = (0.55 * t1 + 0.45 * a1 - penalty) if (t1 >= 0.75 and a1 >= 0.70) else 0.0
+    # 方向 2：artist=right, title=left（自动纠正写反顺序）
+    t2 = _similarity(cand.title, left)
+    a2 = max([_similarity(a, right) for a in cand.artists] + [_similarity(artist_text, right)])
+    s2 = (0.55 * t2 + 0.45 * a2 - penalty) if (t2 >= 0.75 and a2 >= 0.70) else 0.0
+    return max(s1, s2)
+
+
+def _score_song_only_candidate(
+    cand: SongCandidate,
+    song_hint: str,
+    wants_special: bool,
+) -> float:
+    penalty = _candidate_penalty(cand.title, wants_special)
+    if penalty > 0:
+        return 0.0
+    sim = _similarity(cand.title, song_hint)
+    if sim < 0.85:
+        return 0.0
+    # 若候选是虚拟歌姬原曲且标题完全一致，给予微弱优先权重
+    bonus = 0.02 if _extract_virtual_singers_from_artists(cand.artists) else 0.0
+    return sim + bonus
+
+
+def _pick_best_pair(
+    candidates: list[SongCandidate],
+    left: str,
+    right: str,
+    wants_special: bool,
+) -> tuple[SongCandidate | None, float]:
+    best: SongCandidate | None = None
+    best_score = 0.0
+    for cand in candidates:
+        score = _score_pair_candidate(cand, left, right, wants_special)
+        if score > best_score:
+            best_score = score
+            best = cand
+    return best, best_score
+
+
+def _pick_best_song_only(
+    candidates: list[SongCandidate],
+    song_hint: str,
+    wants_special: bool,
+) -> tuple[SongCandidate | None, float]:
+    best: SongCandidate | None = None
+    best_score = 0.0
+    for cand in candidates:
+        score = _score_song_only_candidate(cand, song_hint, wants_special)
+        if score > best_score:
+            best_score = score
+            best = cand
+    return best, best_score
+
+
+def resolve_file_tag(
+    *,
+    rel_path: str,
+    primary_name: str,
+    parent_name: str = "",
+    db_title: str = "",
+    current_title: str = "",
+    current_artist: str = "",
+    bvid: str = "",
+    lookup: MusicLookupClient | None = None,
+    offline: bool = False,
+    force: bool = False,
+) -> TagEntry:
+    """结合本地规则与联网查验，生成单首音频的标签预览项。"""
+    hint = parse_local_hint(primary_name, parent_name=parent_name, db_title=db_title)
+    new_title = ""
+    new_artist = ""
+    source = ""
+    reason = ""
+
+    # 分支 A：本地已命中虚拟歌姬（本地为主，联网为辅）
+    if hint.virtual_singers:
+        if not hint.song_hint:
+            return TagEntry(
+                rel_path=rel_path,
+                current_title=current_title,
+                current_artist=current_artist,
+                bvid=bvid,
+                status="unmatched",
+                source="Vsinger规则",
+                reason="识别到虚拟歌姬但未能提取干净歌名",
+            )
+        new_title = hint.song_hint
+        new_artist = " / ".join(hint.virtual_singers)
+        source = "Vsinger规则"
+        reason = "虚拟歌姬规则识别"
+        if not offline and lookup is not None:
+            query = f"{hint.song_hint} {hint.virtual_singers[0]}"
+            cands = lookup.search_netease(query, limit=5)
+            best, score = _pick_best_song_only(cands, hint.song_hint, hint.wants_special_version)
+            if best is not None and score >= 0.85:
+                verified_title = _clean_remote_title_for_vsinger(best.title, hint.song_hint)
+                new_title = verified_title
+                source = "Vsinger+网易云"
+                reason = "虚拟歌姬规则识别并经网易云核对歌名"
+
+    # 分支 B：流行歌 `A - B`（联网查验方向，纠正写反）
+    elif hint.pair is not None:
+        left, right = hint.pair
+        if offline or lookup is None:
+            return TagEntry(
+                rel_path=rel_path,
+                current_title=current_title,
+                current_artist=current_artist,
+                bvid=bvid,
+                status="unmatched",
+                source="离线",
+                reason="离线模式无法确认“歌名/歌手”顺序，已跳过",
+            )
+        query = f"{left} {right}"
+        best, _ = _pick_best_pair(
+            lookup.search_netease(query, limit=5), left, right, hint.wants_special_version
+        )
+        if best is None:
+            best, _ = _pick_best_pair(
+                lookup.search_itunes(query, limit=5), left, right, hint.wants_special_version
+            )
+        if best is None:
+            return TagEntry(
+                rel_path=rel_path,
+                current_title=current_title,
+                current_artist=current_artist,
+                bvid=bvid,
+                status="unmatched",
+                reason="联网未匹配到高置信度歌曲",
+            )
+        new_title = best.title
+        vs_found = _extract_virtual_singers_from_artists(best.artists)
+        new_artist = " / ".join(vs_found) if vs_found else best.artist_display
+        source = best.source
+        reason = "联网核对歌名与歌手"
+
+    # 分支 C：明确 `歌手《歌名》`（联网核对优先，离线/未果回退本地）
+    elif hint.artist_hint and hint.song_hint:
+        if not offline and lookup is not None:
+            query = f"{hint.song_hint} {hint.artist_hint}"
+            best, _ = _pick_best_pair(
+                lookup.search_netease(query, limit=5),
+                hint.artist_hint,
+                hint.song_hint,
+                hint.wants_special_version,
+            )
+            if best is None:
+                best, _ = _pick_best_pair(
+                    lookup.search_itunes(query, limit=5),
+                    hint.artist_hint,
+                    hint.song_hint,
+                    hint.wants_special_version,
+                )
+            if best is not None:
+                new_title = best.title
+                vs_found = _extract_virtual_singers_from_artists(best.artists)
+                new_artist = " / ".join(vs_found) if vs_found else best.artist_display
+                source = best.source
+                reason = "联网核对歌名与歌手"
+        if not new_title:
+            new_title = hint.song_hint
+            new_artist = hint.artist_hint
+            source = "本地规则"
+            reason = "按本地“歌手《歌名》”规则提取"
+
+    # 分支 D：仅歌名（联网查验为主，支持网易云兜底认出未写歌姬名的虚拟歌姬曲目）
+    elif hint.song_hint:
+        if offline or lookup is None:
+            return TagEntry(
+                rel_path=rel_path,
+                current_title=current_title,
+                current_artist=current_artist,
+                bvid=bvid,
+                status="unmatched",
+                source="离线",
+                reason="仅含歌名且处于离线模式，未覆盖",
+            )
+        best, _ = _pick_best_song_only(
+            lookup.search_netease(hint.song_hint, limit=5),
+            hint.song_hint,
+            hint.wants_special_version,
+        )
+        if best is None:
+            best, _ = _pick_best_song_only(
+                lookup.search_itunes(hint.song_hint, limit=5),
+                hint.song_hint,
+                hint.wants_special_version,
+            )
+        if best is None:
+            return TagEntry(
+                rel_path=rel_path,
+                current_title=current_title,
+                current_artist=current_artist,
+                bvid=bvid,
+                status="unmatched",
+                reason="联网未匹配到高置信度歌曲",
+            )
+        new_title = best.title
+        vs_found = _extract_virtual_singers_from_artists(best.artists)
+        if vs_found:
+            new_artist = " / ".join(vs_found)
+            source = f"{best.source}(歌姬)"
+            reason = "经联网曲库识别为虚拟歌姬歌曲"
+        else:
+            new_artist = best.artist_display
+            source = best.source
+            reason = "经联网曲库补全原唱歌手"
+    else:
+        return TagEntry(
+            rel_path=rel_path,
+            current_title=current_title,
+            current_artist=current_artist,
+            bvid=bvid,
+            status="unmatched",
+            reason="无法从文件名提取有效歌名线索",
+        )
+
+    if not force and current_title == new_title and current_artist == new_artist:
+        return TagEntry(
+            rel_path=rel_path,
+            current_title=current_title,
+            current_artist=current_artist,
+            new_title=new_title,
+            new_artist=new_artist,
+            bvid=bvid,
+            status="unchanged",
+            source=source,
+            reason="当前标签已一致，跳过",
+        )
+
+    return TagEntry(
+        rel_path=rel_path,
+        current_title=current_title,
+        current_artist=current_artist,
+        new_title=new_title,
+        new_artist=new_artist,
+        bvid=bvid,
+        status="matched",
+        source=source,
+        reason=reason,
+    )
+
+
+class TagService:
+    """批量音频标签识别预览与精简 ID3v2.3 写入服务。"""
+
+    def __init__(
+        self,
+        config: AppConfig,
+        db: MediaDatabase,
+        lookup_client: MusicLookupClient | None = None,
+    ) -> None:
+        self.config = config
+        self.db = db
+        self._lookup_client = lookup_client
+
+    def _display_path(self, fp: Path) -> str:
+        try:
+            return self.config.to_rel_path(fp)
+        except (ConfigError, ValueError):
+            return str(fp.resolve())
+
+    def _resolve_target_path(self, entry_path: str) -> Path:
+        p = Path(entry_path)
+        if p.is_absolute():
+            return p
+        return self.config.resolve_rel_path(entry_path)
+
+    def plan_tags(
+        self,
+        *,
+        target_dir: Path | None = None,
+        offline: bool = False,
+        force: bool = False,
+        on_progress: ProgressCallback | None = None,
+    ) -> TagPlan:
+        """递归扫描音频并生成标签识别预览计划（零磁盘改动）。"""
+        scan = (target_dir or self.config.audio_path).expanduser()
+        plan = TagPlan(offline=offline)
+        if not scan.exists():
+            _emit(on_progress, "tag", f"扫描目录不存在：{scan}", level="warning")
+            return plan
+
+        files = sorted(
+            p for p in scan.rglob("*") if p.is_file() and p.suffix.lower() in TAGGABLE_EXTS
+        )
+        plan.scanned = len(files)
+        if not files:
+            _emit(on_progress, "tag", "未发现可处理的 MP3 / M4A 文件。", level="warning")
+            return plan
+
+        owns_lookup = False
+        lookup: MusicLookupClient | None = None
+        if not offline:
+            if self._lookup_client is not None:
+                lookup = self._lookup_client
+            else:
+                lookup = MusicLookupClient()
+                owns_lookup = True
+
+        try:
+            for idx, fp in enumerate(files, start=1):
+                rel = self._display_path(fp)
+                _emit(
+                    on_progress,
+                    "tag",
+                    f"正在识别音频标签第 {idx} 个，共 {len(files)} 个：{fp.name}",
+                    current=idx,
+                    total=len(files),
+                )
+                cur_title, cur_artist, cur_bvid = read_audio_tags(fp)
+                linked = (
+                    self.db.find_by_audio_rel_path(rel)
+                    if not Path(rel).is_absolute()
+                    else None
+                )
+                primary = (linked.part_title if linked and linked.part_title else "") or fp.stem
+                db_title = linked.title if linked else ""
+                bvid = cur_bvid or (linked.bvid if linked else "")
+                parent_name = fp.parent.name if fp.parent != scan else ""
+
+                entry = resolve_file_tag(
+                    rel_path=rel,
+                    primary_name=primary,
+                    parent_name=parent_name,
+                    db_title=db_title,
+                    current_title=cur_title,
+                    current_artist=cur_artist,
+                    bvid=bvid,
+                    lookup=lookup,
+                    offline=offline,
+                    force=force,
+                )
+                plan.entries.append(entry)
+        finally:
+            if owns_lookup and lookup is not None:
+                lookup.close()
+
+        return plan
+
+    def apply_tags(
+        self,
+        plan: TagPlan,
+        *,
+        force: bool = False,
+        on_progress: ProgressCallback | None = None,
+    ) -> tuple[int, int]:
+        """按预览计划写入精简 ID3v2.3 标签（仅歌名 + 歌手名 + 保留隐藏 BVID）。"""
+        targets = [
+            e
+            for e in plan.entries
+            if e.status == "matched" or (force and e.status == "unchanged" and e.new_title)
+        ]
+        updated = 0
+        failed = 0
+        for idx, entry in enumerate(targets, start=1):
+            fp = self._resolve_target_path(entry.rel_path)
+            _emit(
+                on_progress,
+                "tag",
+                f"正在写入标签第 {idx} 个，共 {len(targets)} 个：{fp.name}",
+                current=idx,
+                total=len(targets),
+            )
+            if not fp.exists():
+                failed += 1
+                _emit(on_progress, "tag", f"文件不存在，跳过：{fp.name}", level="warning")
+                continue
+            try:
+                write_audio_tags(
+                    fp,
+                    title=entry.new_title,
+                    artist=entry.new_artist,
+                    bvid=entry.bvid,
+                    clean=True,
+                )
+                updated += 1
+            except Exception as exc:
+                failed += 1
+                _emit(on_progress, "tag", f"写入标签失败 {fp.name}：{exc}", level="error")
+        return updated, failed

@@ -296,3 +296,27 @@ class DanmakuResult:
     ass_rel_path: str | None = None
     fetched_dates: list[str] = field(default_factory=list)
     skipped_dates: list[str] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class TagEntry:
+    """音频标签识别单条预览项。"""
+
+    rel_path: str
+    current_title: str = ""
+    current_artist: str = ""
+    new_title: str = ""
+    new_artist: str = ""
+    bvid: str = ""
+    status: Literal["matched", "unchanged", "unmatched"] = "unmatched"
+    source: str = ""
+    reason: str = ""
+
+
+@dataclass(slots=True)
+class TagPlan:
+    """音频标签识别完整计划。"""
+
+    entries: list[TagEntry] = field(default_factory=list)
+    scanned: int = 0
+    offline: bool = False
