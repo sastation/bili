@@ -117,6 +117,11 @@ class NetworkConfig:
 
 
 @dataclass(slots=True)
+class TuiConfig:
+    theme: str = ""
+
+
+@dataclass(slots=True)
 class AppConfig:
     storage: StorageConfig = field(default_factory=StorageConfig)
     auth: AuthConfig = field(default_factory=AuthConfig)
@@ -124,6 +129,7 @@ class AppConfig:
     audio: AudioConfig = field(default_factory=AudioConfig)
     danmaku: DanmakuConfig = field(default_factory=DanmakuConfig)
     network: NetworkConfig = field(default_factory=NetworkConfig)
+    tui: TuiConfig = field(default_factory=TuiConfig)
     config_path: Path | None = None
 
     @property
@@ -151,6 +157,10 @@ class AppConfig:
     @property
     def derived_cookies_path(self) -> Path:
         return self.credentials_path.parent / "cookies.txt"
+
+    @property
+    def tui_state_path(self) -> Path:
+        return self.credentials_path.parent / "tui_state.json"
 
     def ensure_storage_dirs(self) -> None:
         self.storage_root.mkdir(parents=True, exist_ok=True)
@@ -236,6 +246,7 @@ def load_config(explicit_path: str | Path | None = None) -> AppConfig:
     dm_raw = _section(raw, "danmaku")
     ass_raw = _section(raw, "danmaku", "ass")
     net_raw = _section(raw, "network")
+    tui_raw = _section(raw, "tui")
 
     d = AppConfig()
     storage = StorageConfig(
@@ -323,6 +334,9 @@ def load_config(explicit_path: str | Path | None = None) -> AppConfig:
         min_interval_sec=float(net_raw.get("min_interval_sec", d.network.min_interval_sec)),
         max_retries=int(net_raw.get("max_retries", d.network.max_retries)),
     )
+    tui = TuiConfig(
+        theme=str(tui_raw.get("theme", d.tui.theme)).strip(),
+    )
 
     return _validate_config(
         AppConfig(
@@ -332,6 +346,7 @@ def load_config(explicit_path: str | Path | None = None) -> AppConfig:
             audio=audio,
             danmaku=danmaku,
             network=network,
+            tui=tui,
             config_path=cfg_path,
         )
     )
@@ -403,6 +418,9 @@ display_area = 0.85                  # 允许占用的屏幕高度比例
 timeout_sec = 20.0                   # API 请求超时时间
 min_interval_sec = 0.5               # 常规 API 最小请求间隔
 max_retries = 3                      # 指数退避最大重试次数
+
+[tui]
+theme = ""                           # TUI 默认皮肤（留空则自动记忆上次 Ctrl+P 所选皮肤）
 """
 
 

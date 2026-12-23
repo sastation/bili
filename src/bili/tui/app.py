@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 from pathlib import Path
 from typing import Literal
@@ -66,6 +67,31 @@ ASYNC_BUTTON_IDS: tuple[str, ...] = (
 )
 
 
+def load_saved_tui_theme(state_path: Path) -> str | None:
+    """读取上次保存的 TUI 皮肤名；文件缺失或损坏时安全返回 None。"""
+    if not state_path.exists():
+        return None
+    try:
+        raw = json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    theme = raw.get("theme")
+    return theme.strip() if isinstance(theme, str) and theme.strip() else None
+
+
+def save_tui_theme(state_path: Path, theme_name: str) -> None:
+    """原子保存当前 TUI 皮肤名至 tui_state.json。"""
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = state_path.with_suffix(state_path.suffix + ".tmp")
+    tmp_path.write_text(
+        json.dumps({"theme": theme_name}, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    tmp_path.replace(state_path)
+
+
 class BiliApp(App[None]):
     """Bilibili 下载与管理工具统一 TUI 菜单。"""
 
@@ -117,6 +143,17 @@ class BiliApp(App[None]):
     .btn-row Button {
         margin-right: 1;
     }
+    .btn-row Button.-default {
+        background: $primary-darken-2;
+        color: $text;
+        border: tall $primary-lighten-1;
+    }
+    .btn-row Button.-default:hover,
+    .btn-row Button.-default:focus {
+        background: $primary;
+        color: $text;
+        border: tall $accent;
+    }
     .chk-row {
         height: auto;
         margin-bottom: 1;
@@ -150,6 +187,13 @@ class BiliApp(App[None]):
         min-width: 10;
         padding: 0 1;
         margin-left: 1;
+        background: $primary-darken-1;
+        color: $text;
+    }
+    .mini-btn:hover,
+    .mini-btn:focus {
+        background: $accent;
+        color: $background;
     }
     #log-panel {
         height: 1fr;
@@ -215,8 +259,27 @@ class BiliApp(App[None]):
 
     def on_mount(self) -> None:
         self._init_tables()
+        self._restore_saved_theme()
+        self.theme_changed_signal.subscribe(self, self._on_theme_changed)
         self.log_msg("info", "欢迎使用 bili-manager TUI，左侧菜单或按数字键 1-8 切换功能。")
         self.refresh_config_summary()
+
+    def _restore_saved_theme(self) -> None:
+        saved = load_saved_tui_theme(self.ctx.config.tui_state_path)
+        desired = saved or self.ctx.config.tui.theme.strip()
+        if not desired:
+            return
+        if desired in self.available_themes:
+            self.theme = desired
+        else:
+            self.log_msg("warning", f"未找到已保存/配置的 TUI 皮肤「{desired}」，已回退默认皮肤。")
+
+    def _on_theme_changed(self, theme: object) -> None:
+        name = str(getattr(theme, "name", theme)).strip()
+        if not name:
+            return
+        save_tui_theme(self.ctx.config.tui_state_path, name)
+        self.log_msg("info", f"已保存 TUI 皮肤：{name}")
 
     def on_unmount(self) -> None:
         self.ctx.close()
@@ -677,6 +740,7 @@ class BiliApp(App[None]):
                 f"弹幕样式: {cfg.danmaku.ass.font_name} {cfg.danmaku.ass.font_size}pt "
                 f"alpha={cfg.danmaku.ass.alpha}",
                 f"ffmpeg: {ffmpeg}",
+                f"TUI 皮肤: {self.theme}（Ctrl+P 可切换并自动保存）",
                 f"索引统计: 总计 {st['total']} | 视频完成 {st['video_done']} | "
                 f"音频完成 {st['audio_done']} | 弹幕 {st['with_ass']} | "
                 f"失效 {st['invalid']} | 忽略 {st['ignored']}",

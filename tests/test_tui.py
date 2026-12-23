@@ -200,6 +200,49 @@ def test_tui_log_expand_clear_and_task_lock(app_config: AppConfig, db: MediaData
     ctx.api.close()
 
 
+def test_tui_theme_persistence_and_fallback(app_config: AppConfig, db: MediaDatabase) -> None:
+    app_config.tui.theme = "dracula"
+
+    # 1. 首次启动（无 tui_state.json）：使用 config.toml 的 [tui].theme
+    ctx1 = _make_ctx(app_config, db)
+    app1 = BiliApp(ctx1)
+
+    async def _run1() -> None:
+        async with app1.run_test(size=(120, 40)) as pilot:
+            assert app1.theme == "dracula"
+            # 模拟 Ctrl+P 换肤，自动写入 tui_state.json
+            app1.theme = "nord"
+            await pilot.pause(0.1)
+            assert app_config.tui_state_path.exists()
+            assert "nord" in app_config.tui_state_path.read_text(encoding="utf-8")
+
+    asyncio.run(_run1())
+    ctx1.api.close()
+
+    # 2. 重新启动：优先恢复 tui_state.json 中的 nord（高于 config.toml 的 dracula）
+    ctx2 = _make_ctx(app_config, db)
+    app2 = BiliApp(ctx2)
+
+    async def _run2() -> None:
+        async with app2.run_test(size=(120, 40)):
+            assert app2.theme == "nord"
+
+    asyncio.run(_run2())
+    ctx2.api.close()
+
+    # 3. 写入非法主题名：安全回退不崩溃
+    app_config.tui_state_path.write_text('{"theme": "not-a-real-theme"}\n', encoding="utf-8")
+    ctx3 = _make_ctx(app_config, db)
+    app3 = BiliApp(ctx3)
+
+    async def _run3() -> None:
+        async with app3.run_test(size=(120, 40)):
+            assert app3.theme in app3.available_themes
+
+    asyncio.run(_run3())
+    ctx3.api.close()
+
+
 def test_cli_routes_no_args_and_tui_subcommand() -> None:
     with patch("bili.tui.launch_tui") as mock_launch:
         res1 = runner.invoke(app, [])

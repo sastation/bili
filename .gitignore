@@ -17,6 +17,7 @@ cookie*
 cookies.txt
 *.cookies.txt
 credentials.json
+tui_state.json
 config.toml
 dist/
 build/

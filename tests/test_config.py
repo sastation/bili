@@ -31,6 +31,7 @@ def test_default_config_values() -> None:
     assert cfg.audio.loudnorm_i == -14.0
     assert cfg.audio.loudnorm_tp == -1.5
     assert cfg.audio.loudnorm_lra == 11.0
+    assert cfg.tui.theme == ""
 
 
 def test_config_path_priority(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -101,5 +102,10 @@ def test_invalid_config_raises(tmp_path: Path) -> None:
         load_config(bad_mp)
 
     ok_mp = tmp_path / "ok_mp.toml"
-    ok_mp.write_text("[download]\nmultipart_subdir_above = 1\n", encoding="utf-8")
-    assert load_config(ok_mp).download.multipart_subdir_above == 1
+    ok_mp.write_text(
+        '[download]\nmultipart_subdir_above = 1\n[tui]\ntheme = "nord"\n',
+        encoding="utf-8",
+    )
+    loaded_mp = load_config(ok_mp)
+    assert loaded_mp.download.multipart_subdir_above == 1
+    assert loaded_mp.tui.theme == "nord"

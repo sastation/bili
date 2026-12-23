@@ -64,3 +64,6 @@ display_area = 0.85                  # 允许占用的屏幕高度比例
 timeout_sec = 20.0                   # API 请求超时时间
 min_interval_sec = 0.5               # 常规 API 最小请求间隔
 max_retries = 3                      # 指数退避最大重试次数
+
+[tui]
+theme = ""                           # TUI 默认皮肤（留空则自动记忆上次 Ctrl+P 所选皮肤）
