@@ -344,6 +344,75 @@ class MediaDatabase:
             )
             return cur.rowcount
 
+    def reset_video_missing(self, bvid: str, page: int) -> int:
+        """单侧重置缺失的视频记录为未下载，不影响同条目音频与字幕。"""
+        now = utc_now_iso()
+        with self.conn:
+            cur = self.conn.execute(
+                """
+                UPDATE media_items
+                SET video_status = 'none',
+                    video_rel_path = NULL,
+                    video_downloaded_at = NULL,
+                    updated_at = ?
+                WHERE bvid = ? AND page = ?
+                """,
+                (now, bvid, page),
+            )
+            return cur.rowcount
+
+    def reset_audio_missing(self, bvid: str, page: int) -> int:
+        """单侧重置缺失的音频记录为未下载，不影响同条目视频与字幕。"""
+        now = utc_now_iso()
+        with self.conn:
+            cur = self.conn.execute(
+                """
+                UPDATE media_items
+                SET audio_status = 'none',
+                    audio_rel_path = NULL,
+                    audio_format = NULL,
+                    audio_processed_at = NULL,
+                    updated_at = ?
+                WHERE bvid = ? AND page = ?
+                """,
+                (now, bvid, page),
+            )
+            return cur.rowcount
+
+    def reset_ass_missing(self, bvid: str, page: int) -> int:
+        """单侧清空缺失的 ASS 字幕路径，不影响同条目音视频。"""
+        now = utc_now_iso()
+        with self.conn:
+            cur = self.conn.execute(
+                """
+                UPDATE media_items
+                SET ass_rel_path = NULL,
+                    ass_mode = NULL,
+                    ass_updated_at = NULL,
+                    updated_at = ?
+                WHERE bvid = ? AND page = ?
+                """,
+                (now, bvid, page),
+            )
+            return cur.rowcount
+
+    def delete_if_empty(self, bvid: str, page: int) -> bool:
+        """当某条记录音视频均为 none 且无任何本地路径映射时，清除该空壳行。"""
+        with self.conn:
+            cur = self.conn.execute(
+                """
+                DELETE FROM media_items
+                WHERE bvid = ? AND page = ?
+                  AND video_status = 'none'
+                  AND audio_status = 'none'
+                  AND video_rel_path IS NULL
+                  AND audio_rel_path IS NULL
+                  AND ass_rel_path IS NULL
+                """,
+                (bvid, page),
+            )
+            return cur.rowcount > 0
+
     def update_audio_rel_path_by_old(self, old_rel_path: str, new_rel_path: str) -> int:
         old_norm = _assert_relative_posix(old_rel_path)
         new_norm = _assert_relative_posix(new_rel_path)

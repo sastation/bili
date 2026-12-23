@@ -174,7 +174,7 @@ uv run bili -c ./config.toml tui
 | `bili lib ls` | `[-k/--keyword K] [-u/--uploader U] [-f/--fav F] [-s/--status S] [--missing-audio] [-n/--limit N]` | 查询本地 SQLite 媒体索引 |
 | `bili lib export <output>` | — | 导出纯文本已下载备份清单 |
 | `bili lib mark-ignored <bvid>` | `[-p/--page N] [--note TEXT]` | 手动标记指定视频为已拥有/忽略 |
-| `bili lib relink` | `[--apply]` | 扫描手工 `mv` 移动后的断链路径并重连（默认仅预览） |
+| `bili lib relink` | `[--apply] [--clean-missing]` | 扫描手工 `mv` 移动后的断链路径并重连（默认仅预览，加 `--clean-missing` 可重置已删除记录为未下载） |
 | `bili migrate import-downfav <path>` | — | 幂等导入旧版 `downfav.list` 至 SQLite 基线 |
 | `bili migrate claim-existing <fav>` | `[--dir P] [--type video\|audio] [--apply]` | 对账认领存量目录文件（默认仅预览） |
 
@@ -262,7 +262,7 @@ uv sync --python 3.12
 3. **提示 Cookie 需要续期或历史弹幕无权限？**
    B 站主动刷新 Cookie 需要额外 `CorrespondPath` 校验，安全起见可直接重新运行 `uv run bili auth login` 扫码更新。历史弹幕依赖有效登录态/大会员权限；抓取中途若中断或受限，已完成日期的进度和弹幕会保留在 SQLite 中，恢复后重跑即可断点续抓。
 4. **手工 `mv` 归类移动了下载目录，对数据有影响吗？**
-   不会触发重复下载（去重依据 `bvid` + `page`）；但库内相对路径会变成旧路径。整理完成后执行 `uv run bili lib relink`（预览）和 `uv run bili lib relink --apply`（或在 TUI 索引页点“预览路径重连 / 确认重连路径”）即可自动重新关联（音频优先按内嵌 `BVID` 标签匹配，视频按父目录+文件名匹配，弹幕 `.ass` 自动跟随视频）。
+   不会触发重复下载（去重依据 `bvid` + `page`）；但库内相对路径会变成旧路径。整理完成后执行 `uv run bili lib relink`（预览）和 `uv run bili lib relink --apply`（或在 TUI 索引页点“预览路径重连 / 确认重连路径”）即可自动重新关联（音频优先按内嵌 `BVID` 标签匹配，视频按父目录+文件名匹配，弹幕 `.ass` 自动跟随视频）。若文件已被删除且希望允许重新下载，可加 `--apply --clean-missing`（或在 TUI 勾选“确认重连时同时重置缺失记录为未下载”）：单侧缺失重置为未下载，若某条目所有本地文件均已删除则顺手清除该空壳记录（内置未挂载空盘防误操作保护）。
 5. **怎么确认 `ffmpeg` 已就绪？**
    运行 `uv run bili init`（新配置时）或在 TUI 中按 `8` 查看「配置与环境总览」中的 `ffmpeg` 路径。
 

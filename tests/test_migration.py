@@ -7,8 +7,10 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from bili.audio import read_audio_bvid, write_audio_tags
-from bili.config import AppConfig
+from bili.config import AppConfig, StorageConfig
 from bili.db import MediaDatabase
 from bili.downloader import Downloader
 from bili.migration import (
@@ -21,7 +23,7 @@ from bili.migration import (
     plan_relink_paths,
     sanitize_legacy_title,
 )
-from bili.models import AuthStatus, FavoriteFolder
+from bili.models import AuthStatus, BiliError, FavoriteFolder
 
 
 class _FakeAuth:
@@ -214,12 +216,72 @@ def test_relink_moved_multipart_audio_video_ass_and_edge_cases(
     assert entry_map[("BV1steal0001", 1, "video")].status == "missing"
     assert db.get_item("BV1xyz0000001", 1).audio_rel_path == "audio/xyz/后来.m4a"  # type: ignore[union-attr]
 
-    # 应用后精确更新 4 条记录（2 audio + 1 video + 1 ass）
-    updated_count = apply_relink_plan(db, plan)
-    assert updated_count == 4
+    # 默认 clean_missing=False：只更新 4 条 matched，不重置 missing 记录（防误操作）
+    relinked, reset_count = apply_relink_plan(db, plan, config=app_config)
+    assert relinked == 4
+    assert reset_count == 0
+    assert db.get_item("BV1miss00001", 1).video_status == "downloaded"  # type: ignore[union-attr]
     item1 = db.get_item("BV1xyz0000001", 1)
     assert item1 is not None
     assert item1.audio_rel_path == "audio/经典歌曲/xyz/后来.m4a"
     assert item1.video_rel_path == "video/经典歌曲/xyz/后来.mp4"
     assert item1.ass_rel_path == "video/经典歌曲/xyz/后来.ass"
     assert db.get_item("BV1xyz0000001", 2).audio_rel_path == "audio/经典歌曲/xyz/约定.m4a"  # type: ignore[union-attr]
+
+
+def test_relink_clean_missing_resets_single_side_and_guards_empty_disk(
+    tmp_path: Path, app_config: AppConfig, db: MediaDatabase
+) -> None:
+    # 1. 同条目视频完好、音频被删除：开启 clean_missing 后仅重置音频侧，允许重新下载
+    good_video = app_config.video_path / "Ai" / "歌曲.mp4"
+    good_video.parent.mkdir(parents=True, exist_ok=True)
+    good_video.write_bytes(b"mp4")
+    db.update_video_status("BV1single0001", 1, "downloaded", app_config.to_rel_path(good_video))
+    db.update_audio_status("BV1single0001", 1, "downloaded", "audio/Ai/歌曲.mp3", "mp3")
+
+    plan = plan_relink_paths(db, app_config)
+    assert len(plan.entries) == 1
+    assert plan.entries[0].media_type == "audio"
+    assert plan.entries[0].status == "missing"
+
+    relinked, reset_count = apply_relink_plan(
+        db, plan, config=app_config, clean_missing=True
+    )
+    assert relinked == 0
+    assert reset_count == 1
+    item = db.get_item("BV1single0001", 1)
+    assert item is not None
+    assert item.video_status == "downloaded"
+    assert item.video_rel_path == "video/Ai/歌曲.mp4"
+    assert item.audio_status == "none"
+    assert item.audio_rel_path is None
+
+    # 再次扫描不再报断链
+    assert plan_relink_paths(db, app_config).entries == []
+
+    # Downloader 认为该条目音频侧未完成，可重新下载
+    dl = Downloader(app_config, db, _FakeApi([]), _FakeAuth())  # type: ignore[arg-type]
+    assert dl._check_should_skip(
+        "BV1single0001", 1, "歌曲", audio_only=True, out_dir=app_config.audio_path
+    ) is None
+
+    # 2. 同条目视频、音频、ASS 全部已删除：clean_missing 后自动清除空壳行
+    db.update_video_status("BV1allGone01", 1, "downloaded", "video/gone/all.mp4")
+    db.update_audio_status("BV1allGone01", 1, "downloaded", "audio/gone/all.mp3", "mp3")
+    db.update_ass_path("BV1allGone01", 1, "video/gone/all.ass", "current")
+    gone_plan = plan_relink_paths(db, app_config)
+    relinked2, reset2 = apply_relink_plan(db, gone_plan, config=app_config, clean_missing=True)
+    assert relinked2 == 0
+    assert reset2 == 3
+    assert db.get_item("BV1allGone01", 1) is None
+
+    # 3. 空盘防误操作：storage_root 下无任何媒体文件时拒绝批量重置缺失记录
+    empty_root = tmp_path / "unmounted_disk"
+    empty_root.mkdir(parents=True)
+    empty_cfg = AppConfig(storage=StorageConfig(root=empty_root))
+    with MediaDatabase(empty_cfg.db_path) as empty_db:
+        empty_db.update_video_status("BV1safe000001", 1, "downloaded", "video/a.mp4")
+        empty_plan = plan_relink_paths(empty_db, empty_cfg)
+        with pytest.raises(BiliError, match="安全保护"):
+            apply_relink_plan(empty_db, empty_plan, config=empty_cfg, clean_missing=True)
+        assert empty_db.get_item("BV1safe000001", 1).video_status == "downloaded"  # type: ignore[union-attr]

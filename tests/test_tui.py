@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from textual.containers import Vertical
-from textual.widgets import Button, ContentSwitcher, DataTable, Input, Static
+from textual.widgets import Button, Checkbox, ContentSwitcher, DataTable, Input, Static
 from typer.testing import CliRunner
 
 from bili.api import BiliApiClient
@@ -77,11 +77,12 @@ def test_tui_navigation_and_core_workflows(app_config: AppConfig, db: MediaDatab
             moved_audio.parent.mkdir(parents=True, exist_ok=True)
             moved_audio.write_bytes(b"mp3")
             db.update_audio_status("BV1tuiRelink", 1, "downloaded", "audio/xyz/歌1.mp3", "mp3")
+            db.update_audio_status("BV1tuiMissing", 1, "downloaded", "audio/gone/删掉.mp3", "mp3")
             await pilot.click("#btn-lib-relink-preview")
             await tui.workers.wait_for_complete()
             await pilot.pause(0.1)
             assert db.get_item("BV1tuiRelink", 1).audio_rel_path == "audio/xyz/歌1.mp3"  # type: ignore[union-attr]
-            # 预览完成后按 l 还原日志区，再点击确认重连按钮
+            # 预览完成后按 l 还原日志区，默认未勾选时只重连 matched，不重置 missing
             await pilot.press("l")
             await pilot.click("#btn-lib-relink-apply")
             await pilot.pause(0.1)
@@ -89,6 +90,17 @@ def test_tui_navigation_and_core_workflows(app_config: AppConfig, db: MediaDatab
                 db.get_item("BV1tuiRelink", 1).audio_rel_path  # type: ignore[union-attr]
                 == "audio/经典歌曲/xyz/歌1.mp3"
             )
+            assert db.get_item("BV1tuiMissing", 1).audio_status == "downloaded"  # type: ignore[union-attr]
+
+            # 勾选“同时重置缺失记录”后重新预览并确认，全空记录自动清除
+            tui.query_one("#lib-relink-clean-missing", Checkbox).value = True
+            await pilot.click("#btn-lib-relink-preview")
+            await tui.workers.wait_for_complete()
+            await pilot.pause(0.1)
+            await pilot.press("l")
+            await pilot.click("#btn-lib-relink-apply")
+            await pilot.pause(0.1)
+            assert db.get_item("BV1tuiMissing", 1) is None
 
             # 切换至音频面板执行重命名预览
             await pilot.press("4")

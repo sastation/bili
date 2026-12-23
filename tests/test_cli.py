@@ -54,15 +54,28 @@ def test_cli_lib_relink_preview_and_apply(tmp_path: Path) -> None:
     moved.write_bytes(b"mp3")
     with MediaDatabase(cfg.db_path) as db:
         db.update_audio_status("BV1cliRelink1", 1, "downloaded", "audio/xyz/曲目.mp3", "mp3")
+        db.update_audio_status("BV1cliMissing", 1, "downloaded", "audio/gone/已删.mp3", "mp3")
 
     res_preview = runner.invoke(app, ["--config", str(cfg_path), "lib", "relink"])
     assert res_preview.exit_code == 0
     assert "可重连 1 条" in res_preview.stdout
+    assert "缺失 1 条" in res_preview.stdout
     with MediaDatabase(cfg.db_path) as db:
         assert db.get_item("BV1cliRelink1", 1).audio_rel_path == "audio/xyz/曲目.mp3"  # type: ignore[union-attr]
 
+    # 默认 --apply 只重连 matched，不重置 missing（防误操作）
     res_apply = runner.invoke(app, ["--config", str(cfg_path), "lib", "relink", "--apply"])
     assert res_apply.exit_code == 0
     assert "已重连更新 1 条" in res_apply.stdout
     with MediaDatabase(cfg.db_path) as db:
         assert db.get_item("BV1cliRelink1", 1).audio_rel_path == "audio/经典歌曲/xyz/曲目.mp3"  # type: ignore[union-attr]
+        assert db.get_item("BV1cliMissing", 1).audio_status == "downloaded"  # type: ignore[union-attr]
+
+    # 显式加 --clean-missing 后，因该条目全侧皆空，空壳行自动清除
+    res_clean = runner.invoke(
+        app, ["--config", str(cfg_path), "lib", "relink", "--apply", "--clean-missing"]
+    )
+    assert res_clean.exit_code == 0
+    assert "已重置缺失记录 1 条" in res_clean.stdout
+    with MediaDatabase(cfg.db_path) as db:
+        assert db.get_item("BV1cliMissing", 1) is None

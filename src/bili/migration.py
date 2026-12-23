@@ -407,16 +407,57 @@ def plan_relink_paths(db: MediaDatabase, config: AppConfig) -> RelinkPlan:
     return plan
 
 
-def apply_relink_plan(db: MediaDatabase, plan: RelinkPlan) -> int:
-    """将预览确认后的重连路径写入 SQLite，返回实际更新条数。"""
-    updated = 0
-    for entry in plan.entries:
-        if entry.status != "matched" or not entry.new_rel_path:
+def _has_any_media_files(config: AppConfig) -> bool:
+    """检查存储根目录下是否存在至少一个媒体文件（用于防止外接盘未挂载时误清全库）。"""
+    if not config.storage_root.exists():
+        return False
+    for directory in (config.video_path, config.audio_path):
+        if not directory.exists():
             continue
-        if entry.media_type == "video":
-            updated += db.update_video_rel_path(entry.bvid, entry.page, entry.new_rel_path)
-        elif entry.media_type == "audio":
-            updated += db.update_audio_rel_path(entry.bvid, entry.page, entry.new_rel_path)
-        elif entry.media_type == "ass":
-            updated += db.update_ass_rel_path(entry.bvid, entry.page, entry.new_rel_path)
-    return updated
+        for entry in directory.rglob("*"):
+            if entry.is_file():
+                return True
+    return False
+
+
+def apply_relink_plan(
+    db: MediaDatabase,
+    plan: RelinkPlan,
+    *,
+    config: AppConfig | None = None,
+    clean_missing: bool = False,
+) -> tuple[int, int]:
+    """将预览确认后的重连路径写入 SQLite，并按需重置缺失记录。
+
+    返回：(重连更新条数, 重置缺失条数)。
+    """
+    has_missing = any(entry.status == "missing" for entry in plan.entries)
+    if clean_missing and has_missing and config is not None and not _has_any_media_files(config):
+        raise BiliError(
+            "安全保护：未在存储目录中检测到任何本地媒体文件（可能外接盘未挂载），"
+            "已拒绝重置缺失记录。"
+        )
+
+    relinked = 0
+    reset_count = 0
+    touched_missing: set[tuple[str, int]] = set()
+    for entry in plan.entries:
+        if entry.status == "matched" and entry.new_rel_path:
+            if entry.media_type == "video":
+                relinked += db.update_video_rel_path(entry.bvid, entry.page, entry.new_rel_path)
+            elif entry.media_type == "audio":
+                relinked += db.update_audio_rel_path(entry.bvid, entry.page, entry.new_rel_path)
+            elif entry.media_type == "ass":
+                relinked += db.update_ass_rel_path(entry.bvid, entry.page, entry.new_rel_path)
+        elif clean_missing and entry.status == "missing":
+            if entry.media_type == "video":
+                reset_count += db.reset_video_missing(entry.bvid, entry.page)
+            elif entry.media_type == "audio":
+                reset_count += db.reset_audio_missing(entry.bvid, entry.page)
+            elif entry.media_type == "ass":
+                reset_count += db.reset_ass_missing(entry.bvid, entry.page)
+            touched_missing.add((entry.bvid, entry.page))
+
+    for bvid, page in touched_missing:
+        db.delete_if_empty(bvid, page)
+    return relinked, reset_count

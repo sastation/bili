@@ -495,6 +495,14 @@ class BiliApp(App[None]):
                 classes="form-row",
             ),
             Horizontal(
+                Checkbox(
+                    "确认重连时同时重置缺失记录为未下载（允许重下）",
+                    value=False,
+                    id="lib-relink-clean-missing",
+                ),
+                classes="chk-row",
+            ),
+            Horizontal(
                 Button("查询索引", id="btn-lib-query", variant="primary"),
                 Button("导出清单", id="btn-lib-export"),
                 Button("标记忽略", id="btn-lib-ignore", variant="warning"),
@@ -814,8 +822,27 @@ class BiliApp(App[None]):
         if not self._last_relink_plan:
             self.log_msg("warning", "请先点击“预览路径重连”扫描断链路径。")
             return
-        updated = apply_relink_plan(self.ctx.db, self._last_relink_plan)
-        self.log_msg("success", f"已重连更新 {updated} 条索引路径。")
+        clean_missing = self.query_one("#lib-relink-clean-missing", Checkbox).value
+        missing = sum(1 for e in self._last_relink_plan.entries if e.status == "missing")
+        try:
+            relinked, reset_count = apply_relink_plan(
+                self.ctx.db,
+                self._last_relink_plan,
+                config=self.ctx.config,
+                clean_missing=clean_missing,
+            )
+        except BiliError as exc:
+            self.log_msg("error", f"路径重连失败：{exc}")
+            return
+        self.log_msg(
+            "success",
+            f"已重连更新 {relinked} 条，已重置缺失记录 {reset_count} 条。",
+        )
+        if not clean_missing and missing > 0:
+            self.log_msg(
+                "warning",
+                f"另有 {missing} 条缺失记录未处理，如需允许重下请勾选复选框后再确认。",
+            )
         self._last_relink_plan = None
         self.run_lib_query()
 
@@ -1111,10 +1138,12 @@ class BiliApp(App[None]):
                         f"{e.old_rel_path} -> {target}（{e.reason}）",
                     )
                 matched = sum(1 for e in plan.entries if e.status == "matched")
+                missing = sum(1 for e in plan.entries if e.status == "missing")
                 self.log_msg(
                     "info",
-                    f"扫描完成：发现 {len(plan.entries)} 条断链，可重连 {matched} 条，"
-                    "核对后点击“确认重连路径”。",
+                    f"扫描完成：发现 {len(plan.entries)} 条断链"
+                    f"（可重连 {matched} 条，缺失 {missing} 条）；"
+                    "如需同时重置缺失记录请先勾选复选框，再点击“确认重连路径”。",
                 )
 
             self.call_from_thread(_update)

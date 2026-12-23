@@ -514,6 +514,13 @@ def cmd_lib_mark_ignored(
 def cmd_lib_relink(
     ctx: typer.Context,
     apply: Annotated[bool, typer.Option("--apply", help="确认写入 SQLite（默认仅预览）")] = False,
+    clean_missing: Annotated[
+        bool,
+        typer.Option(
+            "--clean-missing",
+            help="将磁盘已删除(missing)记录重置为未下载（需配合 --apply）",
+        ),
+    ] = False,
 ) -> None:
     """扫描手工移动后断链的本地路径并重新关联（默认仅预览）。"""
     cfg = _load_app_config(ctx)
@@ -542,13 +549,27 @@ def cmd_lib_relink(
             )
         console.print(table)
         matched = sum(1 for e in plan.entries if e.status == "matched")
+        missing = sum(1 for e in plan.entries if e.status == "missing")
         if apply:
-            updated = apply_relink_plan(db, plan)
-            console.print(f"[green]已重连更新 {updated} 条索引路径。[/green]")
+            try:
+                relinked, reset_count = apply_relink_plan(
+                    db, plan, config=cfg, clean_missing=clean_missing
+                )
+            except BiliError as exc:
+                console.print(f"[red]重连失败：[/red]{exc}")
+                raise typer.Exit(code=1) from exc
+            console.print(
+                f"[green]已重连更新 {relinked} 条，已重置缺失记录 {reset_count} 条。[/green]"
+            )
+            if not clean_missing and missing > 0:
+                console.print(
+                    f"[yellow]另有 {missing} 条缺失记录未处理，"
+                    "如需允许重新下载请加 --apply --clean-missing。[/yellow]"
+                )
         else:
             console.print(
-                f"[yellow]预览模式未写入数据库：[/yellow]可重连 {matched} 条，"
-                "确认无误后请加 --apply 执行。"
+                f"[yellow]预览模式未写入数据库：[/yellow]可重连 {matched} 条，缺失 {missing} 条；"
+                "确认重连请加 --apply，如需同时将缺失记录重置为未下载请加 --apply --clean-missing。"
             )
 
 
