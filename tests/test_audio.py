@@ -58,8 +58,22 @@ def _make_sample_mp4(dest: Path) -> Path:
 
 
 def test_parse_mp3_quality_args() -> None:
-    assert parse_mp3_quality_args("vbr2") == ["-c:a", "libmp3lame", "-q:a", "2"]
-    assert parse_mp3_quality_args("192k") == ["-c:a", "libmp3lame", "-b:a", "192k"]
+    assert parse_mp3_quality_args("vbr2") == [
+        "-c:a",
+        "libmp3lame",
+        "-q:a",
+        "2",
+        "-compression_level",
+        "7",
+    ]
+    assert parse_mp3_quality_args("192k") == [
+        "-c:a",
+        "libmp3lame",
+        "-b:a",
+        "192k",
+        "-compression_level",
+        "7",
+    ]
 
 
 def test_parse_ebur128_summary_and_build_fast_loudness_filter() -> None:
@@ -381,3 +395,37 @@ def test_fast_loudness_applies_to_both_mp3_and_m4a_when_enabled(tmp_path: Path) 
     )
     m4a_copy_i = _measure_lufs(m4a_copy)
     assert abs(m4a_copy_i - src_i) < 0.8
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="需要 ffmpeg")
+def test_batch_extract_concurrent_workers_updates_db_and_logs_elapsed(
+    app_config: AppConfig, db: MediaDatabase
+) -> None:
+    app_config.audio.output_format = "mp3"
+    app_config.audio.transcode_workers = 2
+    for idx in (1, 2):
+        src = _make_sample_mp4(app_config.video_path / "Ai" / f"并发曲目{idx}.mp4")
+        db.upsert_metadata(
+            bvid=f"BV1parAudio0{idx}",
+            page=1,
+            title=f"并发曲目{idx}",
+            uploader="UP主",
+            source_fav_name="Ai",
+        )
+        db.update_video_status(
+            f"BV1parAudio0{idx}", 1, "downloaded", app_config.to_rel_path(src)
+        )
+
+    svc = AudioService(app_config, db)
+    events: list[ProgressEvent] = []
+    res = svc.batch_extract(missing_only=True, on_progress=events.append)
+    assert res.processed == 2
+    assert res.failed == 0
+    for idx in (1, 2):
+        item = db.get_item(f"BV1parAudio0{idx}", 1)
+        assert item is not None
+        assert item.audio_status == "extracted"
+        assert item.audio_rel_path == f"audio/Ai/并发曲目{idx}.mp3"
+    done_msgs = [e.message for e in events if "提取音频完成：" in e.message]
+    assert len(done_msgs) == 2
+    assert all("耗时 " in m and "s）" in m for m in done_msgs)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Any
 
@@ -35,6 +36,8 @@ BVID_RE = re.compile(r"(BV[0-9A-Za-z]{10})")
 
 PostAudioHook = Callable[[str, int, Path | None, VideoDetail | None, ProgressCallback | None], None]
 PostDanmakuHook = Callable[[str, int, ProgressCallback | None], None]
+EnqueueAudioJob = Callable[[str, int, Path | None, VideoDetail | None, DownloadPlanItem], bool]
+DEFERRED_SUMMARY_ERR = "__DEFERRED__"
 
 DONE_VIDEO_STATUSES = {"downloaded", "claimed", "legacy_imported"}
 DONE_AUDIO_STATUSES = {"extracted", "downloaded", "claimed"}
@@ -273,6 +276,99 @@ def _is_unavailable_error(exc: Exception) -> bool:
     )
 
 
+class _AudioTranscodePipeline:
+    """单路下载与多进程 ffmpeg 转码解耦流水线（主线程统一读写 SQLite）。"""
+
+    def __init__(
+        self,
+        *,
+        db: MediaDatabase,
+        audio_pipeline: Any,
+        workers: int,
+        summary: DownloadSummary,
+        on_progress: ProgressCallback | None,
+    ) -> None:
+        self.db = db
+        self.audio_pipeline = audio_pipeline
+        self.workers = max(1, workers)
+        self.max_in_flight = self.workers * 2
+        self.summary = summary
+        self.on_progress = on_progress
+        self._executor: ThreadPoolExecutor | None = None
+        self._in_flight: dict[Future[tuple[str, float]], tuple[Any, DownloadPlanItem]] = {}
+
+    def __enter__(self) -> _AudioTranscodePipeline:
+        self._executor = ThreadPoolExecutor(max_workers=self.workers)
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.drain(wait_all=True)
+        if self._executor is not None:
+            self._executor.shutdown(wait=True)
+            self._executor = None
+
+    def drain(self, *, wait_for_one: bool = False, wait_all: bool = False) -> None:
+        if not self._in_flight:
+            return
+        if wait_all:
+            done, _ = wait(list(self._in_flight.keys()))
+        elif wait_for_one:
+            done, _ = wait(list(self._in_flight.keys()), return_when=FIRST_COMPLETED)
+        else:
+            done = {f for f in self._in_flight if f.done()}
+
+        for fut in done:
+            job, plan_item = self._in_flight.pop(fut)
+            try:
+                rel_path, elapsed_sec = fut.result()
+                self.audio_pipeline.commit_transcode_result(
+                    job, rel_path, elapsed_sec, on_progress=self.on_progress
+                )
+                plan_item.target_rel_path = rel_path
+                Downloader._record_summary(self.summary, plan_item, True, None)
+            except Exception as exc:
+                try:
+                    self.db.update_audio_status(job.bvid, job.page, "failed")
+                except Exception:
+                    pass
+                label = getattr(job, "display_title", "") or getattr(job, "title", "") or job.bvid
+                err_msg = f"{job.bvid} (P{job.page}) {label}：{exc}"
+                plan_item.reason = f"音频处理失败：{exc}"
+                _emit(
+                    self.on_progress,
+                    "audio",
+                    f"音频处理失败 {job.bvid} (P{job.page})：{exc}",
+                    level="error",
+                )
+                Downloader._record_summary(self.summary, plan_item, False, err_msg)
+
+    def enqueue(
+        self,
+        bvid: str,
+        page: int,
+        downloaded_audio_path: Path | None,
+        detail: VideoDetail | None,
+        plan_item: DownloadPlanItem,
+    ) -> bool:
+        assert self._executor is not None
+        if len(self._in_flight) >= self.max_in_flight:
+            self.drain(wait_for_one=True)
+        job = self.audio_pipeline.prepare_hook_job(bvid, page, downloaded_audio_path, detail)
+        if job is None:
+            return False
+        fut = self._executor.submit(
+            self.audio_pipeline.run_transcode_job, job, on_progress=self.on_progress
+        )
+        self._in_flight[fut] = (job, plan_item)
+        label = getattr(job, "display_title", "") or getattr(job, "title", "") or bvid
+        _emit(
+            self.on_progress,
+            "audio",
+            f"已入后台转码队列（并发 {self.workers}，在途 {len(self._in_flight)}）：{label}",
+        )
+        return True
+
+
 class Downloader:
     """统一封装收藏夹、单视频、分 P 与合集下载。"""
 
@@ -286,6 +382,7 @@ class Downloader:
         yt_dlp_factory: Callable[[dict[str, Any]], Any] | None = None,
         post_audio_hook: PostAudioHook | None = None,
         post_danmaku_hook: PostDanmakuHook | None = None,
+        audio_pipeline: Any = None,
     ) -> None:
         self.config = config
         self.db = db
@@ -294,6 +391,7 @@ class Downloader:
         self._yt_dlp_factory = yt_dlp_factory or (lambda opts: yt_dlp.YoutubeDL(opts))
         self.post_audio_hook = post_audio_hook
         self.post_danmaku_hook = post_danmaku_hook
+        self.audio_pipeline = audio_pipeline
 
     def list_favorites(self) -> list[FavoriteFolder]:
         st = self.auth.ensure_valid_auth(require_mid=True)
@@ -442,6 +540,7 @@ class Downloader:
         total_pages: int = 1,
         duplicate_part_stems: set[str] | None = None,
         extra_errors: list[str] | None = None,
+        enqueue_audio_job: EnqueueAudioJob | None = None,
     ) -> tuple[DownloadPlanItem, bool, str | None]:
         label = part_title or title or bvid
         display_title = (
@@ -500,8 +599,37 @@ class Downloader:
         existing = self.db.get_item(bvid, page)
         if audio_only and existing and existing.video_rel_path:
             video_file = self.config.resolve_rel_path(existing.video_rel_path)
-            if video_file.exists() and self.post_audio_hook:
+            if video_file.exists() and (enqueue_audio_job or self.post_audio_hook):
                 _emit(on_progress, "audio", f"检测到本地视频，直接提取音频：{bvid} (P{page})")
+                plan_item = DownloadPlanItem(
+                    bvid=bvid,
+                    page=page,
+                    title=display_title,
+                    uploader=uploader,
+                    action="download",
+                    reason="从本地视频提取音频",
+                )
+                if enqueue_audio_job is not None:
+                    try:
+                        enqueued = enqueue_audio_job(bvid, page, None, detail, plan_item)
+                    except Exception as exc:
+                        self.db.update_audio_status(bvid, page, "failed")
+                        return (
+                            DownloadPlanItem(
+                                bvid=bvid,
+                                page=page,
+                                title=display_title,
+                                uploader=uploader,
+                                action="download",
+                                reason=f"音频提取失败：{exc}",
+                            ),
+                            False,
+                            f"{bvid} (P{page}) {label}：{exc}",
+                        )
+                    if enqueued:
+                        return plan_item, False, DEFERRED_SUMMARY_ERR
+                    return plan_item, True, None
+                assert self.post_audio_hook is not None
                 try:
                     self.post_audio_hook(bvid, page, None, detail, on_progress)
                 except Exception as exc:
@@ -525,19 +653,8 @@ class Downloader:
                         f"{bvid} (P{page}) {label}：{exc}",
                     )
                 updated = self.db.get_item(bvid, page)
-                return (
-                    DownloadPlanItem(
-                        bvid=bvid,
-                        page=page,
-                        title=display_title,
-                        uploader=uploader,
-                        action="download",
-                        reason="从本地视频提取音频",
-                        target_rel_path=updated.audio_rel_path if updated else None,
-                    ),
-                    True,
-                    None,
-                )
+                plan_item.target_rel_path = updated.audio_rel_path if updated else None
+                return plan_item, True, None
 
         if audio_only:
             tmp_dir = self.config.storage_root / ".tmp_audio"
@@ -606,6 +723,41 @@ class Downloader:
 
         downloaded_path = _extract_downloaded_path(info)
         if audio_only:
+            if enqueue_audio_job is not None and downloaded_path is not None:
+                plan_item = DownloadPlanItem(
+                    bvid=bvid,
+                    page=page,
+                    title=display_title,
+                    uploader=uploader,
+                    action="download",
+                    reason="纯音频下载完成",
+                )
+                try:
+                    enqueued = enqueue_audio_job(bvid, page, downloaded_path, detail, plan_item)
+                except Exception as exc:
+                    downloaded_path.unlink(missing_ok=True)
+                    self.db.update_audio_status(bvid, page, "failed")
+                    _emit(
+                        on_progress,
+                        "audio",
+                        f"音频处理失败 {bvid} (P{page})：{exc}",
+                        level="error",
+                    )
+                    return (
+                        DownloadPlanItem(
+                            bvid=bvid,
+                            page=page,
+                            title=display_title,
+                            uploader=uploader,
+                            action="download",
+                            reason=f"音频处理失败：{exc}",
+                        ),
+                        False,
+                        f"{bvid} (P{page}) {label}：{exc}",
+                    )
+                if enqueued:
+                    return plan_item, False, DEFERRED_SUMMARY_ERR
+                return plan_item, True, None
             if self.post_audio_hook and downloaded_path is not None:
                 try:
                     self.post_audio_hook(bvid, page, downloaded_path, detail, on_progress)
@@ -719,6 +871,7 @@ class Downloader:
         total_pages: int = 1,
         duplicate_part_stems: set[str] | None = None,
         extra_errors: list[str] | None = None,
+        enqueue_audio_job: EnqueueAudioJob | None = None,
     ) -> tuple[DownloadPlanItem, bool, str | None]:
         """兜底包裹单分 P 处理，确保任何未预期异常都只记录并跳过，不中断整批任务。"""
         try:
@@ -739,6 +892,7 @@ class Downloader:
                 total_pages=total_pages,
                 duplicate_part_stems=duplicate_part_stems,
                 extra_errors=extra_errors,
+                enqueue_audio_job=enqueue_audio_job,
             )
         except Exception as exc:
             label = part_title or title or bvid
@@ -805,92 +959,146 @@ class Downloader:
         out_dir = base_dir / sanitize_filename(folder.title, max_len=80)
 
         summary = DownloadSummary(dry_run=dry_run)
-        for idx, media in enumerate(medias, start=1):
-            bvid = str(media.get("bvid") or "")
-            if not bvid:
-                continue
-            title = str(media.get("title") or "")
-            uploader = str((media.get("upper") or {}).get("name") or "")
-            page_count = int(media.get("page") or 1)
-            cover_url = str(media.get("cover") or "")
-            duration = int(media.get("duration") or 0)
-
-            _emit(
-                on_progress,
-                "sync",
-                f"正在处理第 {idx} 个，共 {len(medias)} 个：{bvid} {title}",
-                current=idx,
-                total=len(medias),
+        use_pipeline = (
+            audio_only
+            and not dry_run
+            and self.audio_pipeline is not None
+            and self.config.audio.transcode_workers > 1
+        )
+        pipeline = (
+            _AudioTranscodePipeline(
+                db=self.db,
+                audio_pipeline=self.audio_pipeline,
+                workers=self.config.audio.transcode_workers,
+                summary=summary,
+                on_progress=on_progress,
             )
+            if use_pipeline
+            else None
+        )
+        if pipeline is not None:
+            pipeline.__enter__()
+        try:
+            for idx, media in enumerate(medias, start=1):
+                bvid = str(media.get("bvid") or "")
+                if not bvid:
+                    continue
+                title = str(media.get("title") or "")
+                uploader = str((media.get("upper") or {}).get("name") or "")
+                page_count = int(media.get("page") or 1)
+                cover_url = str(media.get("cover") or "")
+                duration = int(media.get("duration") or 0)
 
-            if "已失效视频" in title:
-                self.db.upsert_metadata(
-                    bvid=bvid,
-                    page=1,
-                    title=title,
-                    uploader=uploader,
-                    source_fav_id=folder.media_id,
-                    source_fav_name=folder.title,
+                _emit(
+                    on_progress,
+                    "sync",
+                    f"正在处理第 {idx} 个，共 {len(medias)} 个：{bvid} {title}",
+                    current=idx,
+                    total=len(medias),
                 )
-                self.db.update_video_status(bvid, 1, "invalid", note="收藏夹显示已失效视频")
-                summary.items.append(
-                    DownloadPlanItem(
+
+                if "已失效视频" in title:
+                    self.db.upsert_metadata(
                         bvid=bvid,
                         page=1,
                         title=title,
                         uploader=uploader,
-                        action="skip_invalid",
-                        reason="已失效视频",
+                        source_fav_id=folder.media_id,
+                        source_fav_name=folder.title,
                     )
-                )
-                summary.invalid += 1
-                summary.skipped += 1
-                continue
+                    self.db.update_video_status(bvid, 1, "invalid", note="收藏夹显示已失效视频")
+                    summary.items.append(
+                        DownloadPlanItem(
+                            bvid=bvid,
+                            page=1,
+                            title=title,
+                            uploader=uploader,
+                            action="skip_invalid",
+                            reason="已失效视频",
+                        )
+                    )
+                    summary.invalid += 1
+                    summary.skipped += 1
+                    continue
 
-            detail: VideoDetail | None = None
-            if page_count > 1:
-                try:
-                    detail = self.api.get_video_detail(bvid)
-                except Exception as exc:
-                    detail = None
-                    _emit(
-                        on_progress,
-                        "sync",
-                        f"获取分 P 详情失败，降级单条继续 {bvid}：{exc}",
-                        level="warning",
-                    )
+                detail: VideoDetail | None = None
+                if page_count > 1:
+                    try:
+                        detail = self.api.get_video_detail(bvid)
+                    except Exception as exc:
+                        detail = None
+                        _emit(
+                            on_progress,
+                            "sync",
+                            f"获取分 P 详情失败，降级单条继续 {bvid}：{exc}",
+                            level="warning",
+                        )
 
-            if detail and detail.pages:
-                total_pages = len(detail.pages)
-                dup_stems = find_duplicate_part_stems(detail.pages)
-                for p_idx, pinfo in enumerate(detail.pages, start=1):
-                    _emit(
-                        on_progress,
-                        "sync",
-                        f"正在处理第 {idx}/{len(medias)} 个视频的分 P"
-                        f"（第 {p_idx} 个，共 {total_pages} 个）："
-                        f"{pinfo.part_title or f'P{pinfo.page}'}",
-                        current=p_idx,
-                        total=total_pages,
-                    )
+                if detail and detail.pages:
+                    total_pages = len(detail.pages)
+                    dup_stems = find_duplicate_part_stems(detail.pages)
+                    for p_idx, pinfo in enumerate(detail.pages, start=1):
+                        _emit(
+                            on_progress,
+                            "sync",
+                            f"正在处理第 {idx}/{len(medias)} 个视频的分 P"
+                            f"（第 {p_idx} 个，共 {total_pages} 个）："
+                            f"{pinfo.part_title or f'P{pinfo.page}'}",
+                            current=p_idx,
+                            total=total_pages,
+                        )
+                        self.db.upsert_metadata(
+                            bvid=bvid,
+                            page=pinfo.page,
+                            cid=pinfo.cid,
+                            title=detail.title or title,
+                            part_title=pinfo.part_title,
+                            uploader=detail.uploader or uploader,
+                            duration_sec=pinfo.duration_sec or duration,
+                            cover_url=detail.cover_url or cover_url,
+                            source_fav_id=folder.media_id,
+                            source_fav_name=folder.title,
+                        )
+                        item, ok, err = self._run_single_page_safe(
+                            bvid=bvid,
+                            page=pinfo.page,
+                            title=detail.title or title,
+                            part_title=pinfo.part_title,
+                            uploader=detail.uploader or uploader,
+                            out_dir=out_dir,
+                            detail=detail,
+                            audio_only=audio_only,
+                            max_height=max_height,
+                            dry_run=dry_run,
+                            write_danmaku=do_dm,
+                            extract_audio=do_audio,
+                            on_progress=on_progress,
+                            total_pages=total_pages,
+                            duplicate_part_stems=dup_stems,
+                            extra_errors=summary.errors,
+                            enqueue_audio_job=pipeline.enqueue if pipeline else None,
+                        )
+                        if err != DEFERRED_SUMMARY_ERR:
+                            self._record_summary(summary, item, ok, err)
+                        if pipeline is not None:
+                            pipeline.drain()
+                else:
                     self.db.upsert_metadata(
                         bvid=bvid,
-                        page=pinfo.page,
-                        cid=pinfo.cid,
-                        title=detail.title or title,
-                        part_title=pinfo.part_title,
-                        uploader=detail.uploader or uploader,
-                        duration_sec=pinfo.duration_sec or duration,
-                        cover_url=detail.cover_url or cover_url,
+                        page=1,
+                        title=title,
+                        uploader=uploader,
+                        duration_sec=duration or None,
+                        cover_url=cover_url,
                         source_fav_id=folder.media_id,
                         source_fav_name=folder.title,
                     )
                     item, ok, err = self._run_single_page_safe(
                         bvid=bvid,
-                        page=pinfo.page,
-                        title=detail.title or title,
-                        part_title=pinfo.part_title,
-                        uploader=detail.uploader or uploader,
+                        page=1,
+                        title=title,
+                        part_title="",
+                        uploader=uploader,
                         out_dir=out_dir,
                         detail=detail,
                         audio_only=audio_only,
@@ -899,40 +1107,17 @@ class Downloader:
                         write_danmaku=do_dm,
                         extract_audio=do_audio,
                         on_progress=on_progress,
-                        total_pages=total_pages,
-                        duplicate_part_stems=dup_stems,
+                        total_pages=page_count,
                         extra_errors=summary.errors,
+                        enqueue_audio_job=pipeline.enqueue if pipeline else None,
                     )
-                    self._record_summary(summary, item, ok, err)
-            else:
-                self.db.upsert_metadata(
-                    bvid=bvid,
-                    page=1,
-                    title=title,
-                    uploader=uploader,
-                    duration_sec=duration or None,
-                    cover_url=cover_url,
-                    source_fav_id=folder.media_id,
-                    source_fav_name=folder.title,
-                )
-                item, ok, err = self._run_single_page_safe(
-                    bvid=bvid,
-                    page=1,
-                    title=title,
-                    part_title="",
-                    uploader=uploader,
-                    out_dir=out_dir,
-                    detail=detail,
-                    audio_only=audio_only,
-                    max_height=max_height,
-                    dry_run=dry_run,
-                    write_danmaku=do_dm,
-                    extract_audio=do_audio,
-                    on_progress=on_progress,
-                    total_pages=page_count,
-                    extra_errors=summary.errors,
-                )
-                self._record_summary(summary, item, ok, err)
+                    if err != DEFERRED_SUMMARY_ERR:
+                        self._record_summary(summary, item, ok, err)
+                    if pipeline is not None:
+                        pipeline.drain()
+        finally:
+            if pipeline is not None:
+                pipeline.__exit__(None, None, None)
 
         return summary
 
@@ -978,46 +1163,73 @@ class Downloader:
             f"准备处理「{detail.title}」（共 {selected_count} 个分 P）",
             total=selected_count,
         )
-        for idx, page_num in enumerate(selected_pages, start=1):
-            pinfo = page_map.get(page_num)
-            part_title = pinfo.part_title if pinfo else ""
-            _emit(
-                on_progress,
-                "download",
-                f"正在处理第 {idx} 个，共 {selected_count} 个："
-                f"{part_title or detail.title} (P{page_num})",
-                current=idx,
-                total=selected_count,
-            )
-            self.db.upsert_metadata(
-                bvid=detail.bvid,
-                page=page_num,
-                cid=pinfo.cid if pinfo else None,
-                title=detail.title,
-                part_title=part_title,
-                uploader=detail.uploader,
-                duration_sec=(pinfo.duration_sec if pinfo else detail.duration_sec) or None,
-                cover_url=detail.cover_url,
-            )
-            item, ok, err = self._run_single_page_safe(
-                bvid=detail.bvid,
-                page=page_num,
-                title=detail.title,
-                part_title=part_title,
-                uploader=detail.uploader,
-                out_dir=out_dir,
-                detail=detail,
-                audio_only=audio_only,
-                max_height=max_height,
-                dry_run=dry_run,
-                write_danmaku=do_dm,
-                extract_audio=do_audio,
+        use_pipeline = (
+            audio_only
+            and not dry_run
+            and self.audio_pipeline is not None
+            and self.config.audio.transcode_workers > 1
+        )
+        pipeline = (
+            _AudioTranscodePipeline(
+                db=self.db,
+                audio_pipeline=self.audio_pipeline,
+                workers=self.config.audio.transcode_workers,
+                summary=summary,
                 on_progress=on_progress,
-                total_pages=total_pages,
-                duplicate_part_stems=dup_stems,
-                extra_errors=summary.errors,
             )
-            self._record_summary(summary, item, ok, err)
+            if use_pipeline
+            else None
+        )
+        if pipeline is not None:
+            pipeline.__enter__()
+        try:
+            for idx, page_num in enumerate(selected_pages, start=1):
+                pinfo = page_map.get(page_num)
+                part_title = pinfo.part_title if pinfo else ""
+                _emit(
+                    on_progress,
+                    "download",
+                    f"正在处理第 {idx} 个，共 {selected_count} 个："
+                    f"{part_title or detail.title} (P{page_num})",
+                    current=idx,
+                    total=selected_count,
+                )
+                self.db.upsert_metadata(
+                    bvid=detail.bvid,
+                    page=page_num,
+                    cid=pinfo.cid if pinfo else None,
+                    title=detail.title,
+                    part_title=part_title,
+                    uploader=detail.uploader,
+                    duration_sec=(pinfo.duration_sec if pinfo else detail.duration_sec) or None,
+                    cover_url=detail.cover_url,
+                )
+                item, ok, err = self._run_single_page_safe(
+                    bvid=detail.bvid,
+                    page=page_num,
+                    title=detail.title,
+                    part_title=part_title,
+                    uploader=detail.uploader,
+                    out_dir=out_dir,
+                    detail=detail,
+                    audio_only=audio_only,
+                    max_height=max_height,
+                    dry_run=dry_run,
+                    write_danmaku=do_dm,
+                    extract_audio=do_audio,
+                    on_progress=on_progress,
+                    total_pages=total_pages,
+                    duplicate_part_stems=dup_stems,
+                    extra_errors=summary.errors,
+                    enqueue_audio_job=pipeline.enqueue if pipeline else None,
+                )
+                if err != DEFERRED_SUMMARY_ERR:
+                    self._record_summary(summary, item, ok, err)
+                if pipeline is not None:
+                    pipeline.drain()
+        finally:
+            if pipeline is not None:
+                pipeline.__exit__(None, None, None)
 
         return summary
 

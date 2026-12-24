@@ -27,6 +27,7 @@ def test_default_config_values() -> None:
     assert cfg.download.multipart_subdir_above == 2
     assert cfg.audio.output_format == "mp3"
     assert cfg.audio.mp3_quality == "vbr2"
+    assert cfg.audio.transcode_workers == 2
     assert cfg.audio.loudnorm_enabled is True
     assert cfg.audio.loudnorm_i == -14.0
     assert cfg.audio.loudnorm_tp == -1.5
@@ -101,11 +102,19 @@ def test_invalid_config_raises(tmp_path: Path) -> None:
     with pytest.raises(ConfigError):
         load_config(bad_mp)
 
+    bad_workers = tmp_path / "bad_workers.toml"
+    bad_workers.write_text("[audio]\ntranscode_workers = 0\n", encoding="utf-8")
+    with pytest.raises(ConfigError):
+        load_config(bad_workers)
+
     ok_mp = tmp_path / "ok_mp.toml"
     ok_mp.write_text(
-        '[download]\nmultipart_subdir_above = 1\n[tui]\ntheme = "nord"\n',
+        "[download]\nmultipart_subdir_above = 1\n"
+        "[audio]\ntranscode_workers = 4\n"
+        '[tui]\ntheme = "nord"\n',
         encoding="utf-8",
     )
     loaded_mp = load_config(ok_mp)
     assert loaded_mp.download.multipart_subdir_above == 1
+    assert loaded_mp.audio.transcode_workers == 4
     assert loaded_mp.tui.theme == "nord"

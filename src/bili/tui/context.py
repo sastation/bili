@@ -42,6 +42,7 @@ class AppContext:
             api,
             auth,
             post_audio_hook=audio.process_from_hook,
+            audio_pipeline=audio,
             post_danmaku_hook=lambda bvid, page, cb: danmaku.fetch_current_ass(
                 bvid, page=page, on_progress=cb
             ),

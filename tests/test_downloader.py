@@ -463,3 +463,114 @@ def test_unexpected_page_error_and_post_hooks_do_not_abort_batch(
     assert any("坏分P1" in e and "模拟磁盘只读异常" in e for e in summary.errors)
     assert any("联动弹幕" in e and "弹幕接口临时故障" in e for e in summary.errors)
     assert any("联动抽音频" in e and "音频转码模拟异常" in e for e in summary.errors)
+
+
+def test_async_audio_transcode_pipeline_overlaps_and_isolates_error(
+    app_config: AppConfig, db: MediaDatabase
+) -> None:
+    import threading
+    import time
+
+    from bili.audio import AudioTranscodeJob
+    from bili.models import ExternalToolError
+
+    app_config.audio.transcode_workers = 2
+    detail_3p = VideoDetail(
+        bvid="BV1pipe000003",
+        title="流水线合集",
+        uploader="UP主",
+        duration_sec=180,
+        pages=[
+            VideoPageInfo(page=1, cid=1, part_title="一", duration_sec=60),
+            VideoPageInfo(page=2, cid=2, part_title="二", duration_sec=60),
+            VideoPageInfo(page=3, cid=3, part_title="三", duration_sec=60),
+        ],
+    )
+
+    lock = threading.Lock()
+    active = 0
+    max_active = 0
+    dl_order: list[str] = []
+
+    class _FakeAudioPipeline:
+        def prepare_hook_job(
+            self,
+            bvid: str,
+            page: int,
+            downloaded_audio_path: Path | None,
+            detail: VideoDetail | None,
+        ) -> AudioTranscodeJob:
+            assert downloaded_audio_path is not None
+            dst = app_config.audio_path / f"{bvid}_p{page}.mp3"
+            return AudioTranscodeJob(
+                bvid=bvid,
+                page=page,
+                src_path=downloaded_audio_path,
+                dst_path=dst,
+                fmt="mp3",
+                title=f"曲{page}",
+                delete_src=True,
+                display_title=f"曲{page}",
+            )
+
+        def run_transcode_job(
+            self, job: AudioTranscodeJob, *, on_progress: Any = None
+        ) -> tuple[str, float]:
+            nonlocal active, max_active
+            with lock:
+                active += 1
+                max_active = max(max_active, active)
+            try:
+                time.sleep(0.15)
+                if job.page == 2:
+                    raise ExternalToolError("模拟 P2 无音轨失败")
+                job.dst_path.parent.mkdir(parents=True, exist_ok=True)
+                job.dst_path.write_bytes(b"mp3")
+                return app_config.to_rel_path(job.dst_path), 0.15
+            finally:
+                job.src_path.unlink(missing_ok=True)
+                with lock:
+                    active -= 1
+
+        def commit_transcode_result(
+            self,
+            job: AudioTranscodeJob,
+            rel_path: str,
+            elapsed_sec: float,
+            *,
+            on_progress: Any = None,
+        ) -> None:
+            db.update_audio_status(job.bvid, job.page, "downloaded", rel_path, job.fmt)
+
+    calls: list[dict[str, Any]] = []
+
+    class _TrackingYdl(_FakeYdl):
+        def extract_info(self, url: str, download: bool = True) -> dict[str, Any]:
+            dl_order.append(url)
+            return super().extract_info(url, download=download)
+
+    dl = Downloader(
+        app_config,
+        db,
+        _MultipartFakeApi(detail_3p),  # type: ignore[arg-type]
+        _FakeAuth(),  # type: ignore[arg-type]
+        yt_dlp_factory=lambda opts: _TrackingYdl(opts, calls),
+        audio_pipeline=_FakeAudioPipeline(),
+    )
+    summary = dl.download_target("BV1pipe000003", audio_only=True)
+    # 1. 下载严格按顺序单路串行
+    assert len(dl_order) == 3
+    assert dl_order[0].endswith("BV1pipe000003")
+    assert dl_order[1].endswith("?p=2")
+    assert dl_order[2].endswith("?p=3")
+    # 2. 后台转码实际并发重叠（峰值 == 2）
+    assert max_active == 2
+    # 3. 单 P 失败被隔离，临时文件被清理，其余正常入库并汇总 errors
+    assert summary.downloaded == 2
+    assert summary.failed == 1
+    assert len(summary.errors) == 1
+    assert "模拟 P2 无音轨失败" in summary.errors[0]
+    assert db.get_item("BV1pipe000003", 1).audio_status == "downloaded"  # type: ignore[union-attr]
+    assert db.get_item("BV1pipe000003", 2).audio_status == "failed"  # type: ignore[union-attr]
+    assert db.get_item("BV1pipe000003", 3).audio_status == "downloaded"  # type: ignore[union-attr]
+    assert not (app_config.storage_root / ".tmp_audio" / "BV1pipe000003_p2.m4a").exists()

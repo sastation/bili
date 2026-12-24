@@ -6,6 +6,9 @@ import math
 import re
 import shutil
 import subprocess
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
@@ -75,10 +78,10 @@ def parse_mp3_quality_args(mp3_quality: str) -> list[str]:
     if q.startswith("vbr") and q[3:].isdigit():
         level = int(q[3:])
         if 0 <= level <= 9:
-            return ["-c:a", "libmp3lame", "-q:a", str(level)]
+            return ["-c:a", "libmp3lame", "-q:a", str(level), "-compression_level", "7"]
     if q.endswith("k") and q[:-1].isdigit():
-        return ["-c:a", "libmp3lame", "-b:a", q]
-    return ["-c:a", "libmp3lame", "-q:a", "2"]
+        return ["-c:a", "libmp3lame", "-b:a", q, "-compression_level", "7"]
+    return ["-c:a", "libmp3lame", "-q:a", "2", "-compression_level", "7"]
 
 
 def parse_ebur128_summary(stderr_text: str) -> tuple[float, float] | None:
@@ -399,6 +402,25 @@ def extract_song_name(
     return None
 
 
+@dataclass(slots=True)
+class AudioTranscodeJob:
+    """线程安全的纯文件转码与写标签任务描述（不包含 SQLite 连接）。"""
+
+    bvid: str
+    page: int
+    src_path: Path
+    dst_path: Path
+    fmt: str
+    title: str
+    artist: str = ""
+    delete_src: bool = False
+    status_on_done: Literal["downloaded", "extracted"] = "downloaded"
+    display_title: str = ""
+    uploader: str = ""
+    write_db: bool = True
+    clean_tags: bool = True
+
+
 class AudioService:
     """整合音频双路径提取、标签封面写入、批量处理与可预览文件名规整。"""
 
@@ -440,15 +462,51 @@ class AudioService:
             clean=True,
         )
 
-    def process_from_hook(
+    def _build_job_for_item(
+        self,
+        item: MediaItem,
+        *,
+        output_format: str | None = None,
+    ) -> AudioTranscodeJob:
+        if not item.video_rel_path:
+            raise ExternalToolError(f"{item.bvid} (P{item.page}) 缺少本地视频路径")
+        src_path = self.config.resolve_rel_path(item.video_rel_path)
+        if not src_path.exists():
+            raise ExternalToolError(f"本地视频文件不存在：{src_path}")
+
+        fmt = (output_format or self.config.audio.output_format).lower()
+        try:
+            rel_parent = src_path.relative_to(self.config.video_path).parent
+            out_dir = self.config.audio_path / rel_parent
+        except ValueError:
+            fav_sub = (
+                sanitize_filename(item.source_fav_name, max_len=80) if item.source_fav_name else ""
+            )
+            out_dir = self.config.audio_path / fav_sub if fav_sub else self.config.audio_path
+        dst_path = out_dir / f"{src_path.stem}.{fmt}"
+        title = (item.part_title if item.part_title else "") or item.title or dst_path.stem
+        return AudioTranscodeJob(
+            bvid=item.bvid,
+            page=item.page,
+            src_path=src_path,
+            dst_path=dst_path,
+            fmt=fmt,
+            title=title,
+            artist=item.uploader,
+            delete_src=False,
+            status_on_done="extracted",
+            display_title=item.title or item.bvid,
+            uploader=item.uploader,
+        )
+
+    def prepare_hook_job(
         self,
         bvid: str,
         page: int,
         downloaded_audio_path: Path | None,
         detail: VideoDetail | None,
-        on_progress: ProgressCallback | None = None,
-    ) -> None:
-        """供 Downloader 回调：纯音频流后处理或从本地视频提取音频。"""
+    ) -> AudioTranscodeJob | None:
+        """主线程调用：读取 SQLite 信息并构建纯文件级转码任务。"""
         item = self.db.get_item(bvid, page)
         fmt = self.config.audio.output_format
         fav_sub = (
@@ -459,7 +517,6 @@ class AudioService:
         base_out_dir = self.config.audio_path / fav_sub if fav_sub else self.config.audio_path
 
         if downloaded_audio_path is not None:
-            src_path = downloaded_audio_path
             if detail and detail.pages:
                 total_pages = len(detail.pages)
                 dup_stems = find_duplicate_part_stems(detail.pages)
@@ -487,16 +544,95 @@ class AudioService:
                 duplicate_part_stems=dup_stems,
             )
             dst_path = target_dir / f"{stem}.{fmt}"
-            convert_audio_file(src_path, dst_path, self.config.audio, on_progress=on_progress)
-            self._apply_tags_and_cover(dst_path, item, detail)
-            src_path.unlink(missing_ok=True)
-            rel = self.config.to_rel_path(dst_path)
-            self.db.update_audio_status(bvid, page, "downloaded", rel, fmt)
-            _emit(on_progress, "audio", f"音频处理完成：{rel}", level="success")
-            return
+            tag_title = part_title or (detail.title if detail else "") or (
+                item.title if item else dst_path.stem
+            )
+            artist = (detail.uploader if detail else "") or (item.uploader if item else "")
+            return AudioTranscodeJob(
+                bvid=bvid,
+                page=page,
+                src_path=downloaded_audio_path,
+                dst_path=dst_path,
+                fmt=fmt,
+                title=tag_title,
+                artist=artist,
+                delete_src=True,
+                status_on_done="downloaded",
+                display_title=part_title or title or bvid,
+                uploader=artist,
+            )
 
         if item and item.video_rel_path:
-            self.extract_for_item(item, output_format=fmt, on_progress=on_progress)
+            return self._build_job_for_item(item, output_format=fmt)
+        return None
+
+    def run_transcode_job(
+        self,
+        job: AudioTranscodeJob,
+        *,
+        on_progress: ProgressCallback | None = None,
+    ) -> tuple[str, float]:
+        """线程安全执行：纯 ffmpeg 转码、写入标签并按需清理临时源（零 SQLite 访问）。"""
+        t0 = time.perf_counter()
+        try:
+            convert_audio_file(
+                job.src_path,
+                job.dst_path,
+                self.config.audio,
+                output_format_override=job.fmt,
+                on_progress=on_progress,
+            )
+            if self.config.audio.embed_metadata:
+                write_audio_tags(
+                    job.dst_path,
+                    title=job.title,
+                    artist=job.artist,
+                    bvid=job.bvid,
+                    clean=job.clean_tags,
+                )
+        finally:
+            if job.delete_src:
+                job.src_path.unlink(missing_ok=True)
+        elapsed = time.perf_counter() - t0
+        if job.write_db:
+            return self.config.to_rel_path(job.dst_path), elapsed
+        return str(job.dst_path), elapsed
+
+    def commit_transcode_result(
+        self,
+        job: AudioTranscodeJob,
+        rel_or_abs_path: str,
+        elapsed_sec: float,
+        *,
+        on_progress: ProgressCallback | None = None,
+    ) -> None:
+        """主线程调用：统一写入 SQLite 状态并播报含耗时的完成日志。"""
+        if job.write_db:
+            self.db.update_audio_status(
+                job.bvid, job.page, job.status_on_done, rel_or_abs_path, job.fmt
+            )
+        prefix = "提取音频完成" if job.status_on_done == "extracted" else "音频处理完成"
+        _emit(
+            on_progress,
+            "audio",
+            f"{prefix}：{rel_or_abs_path}（耗时 {elapsed_sec:.1f}s）",
+            level="success",
+        )
+
+    def process_from_hook(
+        self,
+        bvid: str,
+        page: int,
+        downloaded_audio_path: Path | None,
+        detail: VideoDetail | None,
+        on_progress: ProgressCallback | None = None,
+    ) -> None:
+        """供 Downloader 同步回调：准备 -> 转码写标签 -> 主线程落库。"""
+        job = self.prepare_hook_job(bvid, page, downloaded_audio_path, detail)
+        if job is None:
+            return
+        rel, elapsed = self.run_transcode_job(job, on_progress=on_progress)
+        self.commit_transcode_result(job, rel, elapsed, on_progress=on_progress)
 
     def extract_for_item(
         self,
@@ -505,35 +641,10 @@ class AudioService:
         output_format: str | None = None,
         on_progress: ProgressCallback | None = None,
     ) -> Path:
-        if not item.video_rel_path:
-            raise ExternalToolError(f"{item.bvid} (P{item.page}) 缺少本地视频路径")
-        src_path = self.config.resolve_rel_path(item.video_rel_path)
-        if not src_path.exists():
-            raise ExternalToolError(f"本地视频文件不存在：{src_path}")
-
-        fmt = (output_format or self.config.audio.output_format).lower()
-        try:
-            rel_parent = src_path.relative_to(self.config.video_path).parent
-            out_dir = self.config.audio_path / rel_parent
-        except ValueError:
-            fav_sub = (
-                sanitize_filename(item.source_fav_name, max_len=80) if item.source_fav_name else ""
-            )
-            out_dir = self.config.audio_path / fav_sub if fav_sub else self.config.audio_path
-        dst_path = out_dir / f"{src_path.stem}.{fmt}"
-
-        convert_audio_file(
-            src_path,
-            dst_path,
-            self.config.audio,
-            output_format_override=fmt,
-            on_progress=on_progress,
-        )
-        self._apply_tags_and_cover(dst_path, item, None)
-        rel = self.config.to_rel_path(dst_path)
-        self.db.update_audio_status(item.bvid, item.page, "extracted", rel, fmt)
-        _emit(on_progress, "audio", f"提取音频完成：{rel}", level="success")
-        return dst_path
+        job = self._build_job_for_item(item, output_format=output_format)
+        rel, elapsed = self.run_transcode_job(job, on_progress=on_progress)
+        self.commit_transcode_result(job, rel, elapsed, on_progress=on_progress)
+        return job.dst_path
 
     def batch_extract(
         self,
@@ -546,6 +657,8 @@ class AudioService:
     ) -> AudioTaskResult:
         result = AudioTaskResult()
         fmt = (output_format or self.config.audio.output_format).lower()
+        workers = max(1, self.config.audio.transcode_workers)
+        jobs: list[AudioTranscodeJob] = []
 
         if target_dir is not None:
             scan = target_dir.expanduser()
@@ -557,7 +670,7 @@ class AudioService:
             _emit(
                 on_progress,
                 "audio",
-                f"准备提取音频（共 {len(videos)} 个视频）",
+                f"准备提取音频（共 {len(videos)} 个视频，并发 {workers}）",
                 total=len(videos),
             )
             for idx, vfile in enumerate(videos, start=1):
@@ -579,54 +692,84 @@ class AudioService:
                     current=idx,
                     total=len(videos),
                 )
-                try:
-                    convert_audio_file(
-                        vfile,
-                        dst_path,
-                        self.config.audio,
-                        output_format_override=fmt,
-                        on_progress=on_progress,
+                jobs.append(
+                    AudioTranscodeJob(
+                        bvid="",
+                        page=1,
+                        src_path=vfile,
+                        dst_path=dst_path,
+                        fmt=fmt,
+                        title=vfile.stem,
+                        artist="",
+                        delete_src=False,
+                        status_on_done="extracted",
+                        display_title=vfile.name,
+                        write_db=False,
+                        clean_tags=False,
                     )
-                    if self.config.audio.embed_metadata:
-                        write_audio_tags(dst_path, title=vfile.stem)
-                    result.processed += 1
-                    result.outputs.append(str(dst_path))
-                except Exception as exc:
-                    result.failed += 1
-                    result.errors.append(f"{vfile.name}: {exc}")
-                    _emit(on_progress, "audio", f"提取失败 {vfile.name}：{exc}", level="error")
-            return result
-
-        items = self.db.query_items(fav=fav, missing_audio=missing_only or not fav)
-        candidates = [i for i in items if i.video_rel_path]
-        _emit(
-            on_progress,
-            "audio",
-            f"准备批量提取音频（共 {len(candidates)} 个视频）",
-            total=len(candidates),
-        )
-        for idx, item in enumerate(candidates, start=1):
-            if missing_only and item.audio_rel_path:
-                result.skipped += 1
-                continue
+                )
+        else:
+            items = self.db.query_items(fav=fav, missing_audio=missing_only or not fav)
+            candidates = [i for i in items if i.video_rel_path]
             _emit(
                 on_progress,
                 "audio",
-                f"正在提取音频第 {idx} 个，共 {len(candidates)} 个："
-                f"{item.title or item.bvid} (P{item.page})",
-                current=idx,
+                f"准备批量提取音频（共 {len(candidates)} 个视频，并发 {workers}）",
                 total=len(candidates),
             )
-            try:
-                out_path = self.extract_for_item(
-                    item, output_format=fmt, on_progress=on_progress
+            for idx, item in enumerate(candidates, start=1):
+                if missing_only and item.audio_rel_path:
+                    result.skipped += 1
+                    continue
+                _emit(
+                    on_progress,
+                    "audio",
+                    f"正在提取音频第 {idx} 个，共 {len(candidates)} 个："
+                    f"{item.title or item.bvid} (P{item.page})",
+                    current=idx,
+                    total=len(candidates),
                 )
-                result.processed += 1
-                result.outputs.append(self.config.to_rel_path(out_path))
-            except Exception as exc:
-                result.failed += 1
-                result.errors.append(f"{item.bvid} (P{item.page}): {exc}")
-                _emit(on_progress, "audio", f"提取失败 {item.bvid}：{exc}", level="error")
+                try:
+                    jobs.append(self._build_job_for_item(item, output_format=fmt))
+                except Exception as exc:
+                    result.failed += 1
+                    result.errors.append(f"{item.bvid} (P{item.page}): {exc}")
+                    _emit(on_progress, "audio", f"提取失败 {item.bvid}：{exc}", level="error")
+
+        if not jobs:
+            return result
+
+        if workers <= 1 or len(jobs) == 1:
+            for job in jobs:
+                try:
+                    rel_or_abs, elapsed = self.run_transcode_job(job, on_progress=on_progress)
+                    self.commit_transcode_result(job, rel_or_abs, elapsed, on_progress=on_progress)
+                    result.processed += 1
+                    result.outputs.append(rel_or_abs)
+                except Exception as exc:
+                    result.failed += 1
+                    err_key = f"{job.bvid} (P{job.page})" if job.bvid else job.display_title
+                    result.errors.append(f"{err_key}: {exc}")
+                    _emit(on_progress, "audio", f"提取失败 {err_key}：{exc}", level="error")
+            return result
+
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            fut_map = {
+                executor.submit(self.run_transcode_job, job, on_progress=on_progress): job
+                for job in jobs
+            }
+            for fut in as_completed(fut_map):
+                job = fut_map[fut]
+                try:
+                    rel_or_abs, elapsed = fut.result()
+                    self.commit_transcode_result(job, rel_or_abs, elapsed, on_progress=on_progress)
+                    result.processed += 1
+                    result.outputs.append(rel_or_abs)
+                except Exception as exc:
+                    result.failed += 1
+                    err_key = f"{job.bvid} (P{job.page})" if job.bvid else job.display_title
+                    result.errors.append(f"{err_key}: {exc}")
+                    _emit(on_progress, "audio", f"提取失败 {err_key}：{exc}", level="error")
         return result
 
     def plan_rename(

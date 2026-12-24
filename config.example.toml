@@ -33,14 +33,15 @@ container = "mp4"                    # 输出封装容器：mp4 | mkv
 format_override = ""                 # 可选高级字段：非空时直接使用 yt-dlp 格式表达式
 
 [audio]
-output_format = "mp3"                # mp3（默认，做响度均衡）| m4a（原格式零重编码）
-mp3_quality = "vbr2"                 # MP3 音质：vbr0~vbr9 或码率如 "192k" / "320k"
-loudnorm_enabled = true              # 仅在转码（mp3）时生效
+output_format = "mp3"                # mp3 | m4a（开启 loudnorm_enabled 时两者均做快速响度均衡）
+mp3_quality = "vbr2"                 # MP3 音质：vbr0~vbr9 或 "192k"（带快速级别 7）
+transcode_workers = 2                # 本地并发 ffmpeg 转码数（1=串行，R4S 可设 2~4）
+loudnorm_enabled = true              # 开启时 mp3 与 m4a 均启用快速响度均衡；关闭时 m4a 无损直拷
 loudnorm_i = -14.0                   # 目标综合响度（LUFS）
 loudnorm_tp = -1.5                   # 真峰值上限（dBTP）
-loudnorm_lra = 11.0                  # 目标响度范围（LU）
-embed_cover = true                   # 内嵌视频封面
-embed_metadata = true                # 写入标题/UP主/来源等基础标签
+loudnorm_lra = 11.0                  # 兼容保留字段（快速模式下不依赖 LRA）
+embed_cover = true                   # 兼容保留字段（当前默认写入精简 ID3v2.3 标签）
+embed_metadata = true                # 写入精简 ID3v2.3 标签（歌曲名 + 歌手 + 隐藏 BVID）
 
 [audio.rename]
 rules = ["book_title", "brackets"]   # 内置规则顺序：book_title(《》) | brackets(()) | regex

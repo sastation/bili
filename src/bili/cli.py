@@ -252,6 +252,7 @@ def _make_downloader(
         api,
         auth,
         post_audio_hook=audio_svc.process_from_hook,
+        audio_pipeline=audio_svc,
         post_danmaku_hook=lambda bvid, page, cb: dm_svc.fetch_current_ass(
             bvid, page=page, on_progress=cb
         ),

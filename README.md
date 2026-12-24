@@ -111,7 +111,8 @@ cat ~/.config/bili/config.toml
 | `download.video.container` | `"mp4"` | 输出封装容器（`mp4` / `mkv`） |
 | `download.video.format_override` | `""` | 高级兜底：非空时直接透传 `yt-dlp` 原生格式表达式 |
 | `audio.output_format` | `"mp3"` | 输出音频格式：`"mp3"` 或 `"m4a"`（开启 `loudnorm_enabled` 时两者均做响度均衡） |
-| `audio.mp3_quality` | `"vbr2"` | MP3 音质：`vbr0`–`vbr9` 或固定码率如 `"192k"` / `"320k"` |
+| `audio.mp3_quality` | `"vbr2"` | MP3 音质：`vbr0`–`vbr9` 或固定码率如 `"192k"` / `"320k"`（默认附带 `-compression_level 7` 快速编码，音质仍远优于 CBR 128k） |
+| `audio.transcode_workers` | `2` | 本地并发 `ffmpeg` 转码进程数（下载端始终保持单路串行防爬，仅转码端解耦并发；R4S 等多核主机推荐 `2`–`4`，设为 `1` 可退回串行） |
 | `audio.loudnorm_enabled` | `true` | 开启时 `mp3` 与 `m4a` 均启用快速响度均衡（`ebur128` + 线性增益/轻度限幅）；关闭时 `m4a` 走零重编码无损直拷 |
 | `audio.loudnorm_i` / `loudnorm_tp` / `loudnorm_lra` | `-14.0` / `-1.5` / `11.0` | 目标响度（LUFS）与峰值上限（dBTP）；`lra` 保留作配置兼容字段 |
 | `audio.embed_cover` / `embed_metadata` | `true` / `true` | MP3 与 M4A 均自动内嵌封面及标题 / UP 主 / 来源 / BVID 标签 |
@@ -269,6 +270,8 @@ uv sync --python 3.12
    不会触发重复下载（去重依据 `bvid` + `page`）；但库内相对路径会变成旧路径。整理完成后执行 `uv run bili lib relink`（预览）和 `uv run bili lib relink --apply`（或在 TUI 索引页点“预览路径重连 / 确认重连路径”）即可自动重新关联（音频优先按内嵌 `BVID` 标签匹配，视频按父目录+文件名匹配，弹幕 `.ass` 自动跟随视频）。若文件已被删除且希望允许重新下载，可加 `--apply --clean-missing`（或在 TUI 勾选“确认重连时同时重置缺失记录为未下载”）：单侧缺失重置为未下载，若某条目所有本地文件均已删除则顺手清除该空壳记录（内置未挂载空盘防误操作保护）。
 5. **怎么确认 `ffmpeg` 已就绪？**
    运行 `uv run bili init`（新配置时）或在 TUI 中按 `8` 查看「配置与环境总览」中的 `ffmpeg` 路径。
+6. **纯音频下载与转码流水线怎么调优？**
+   下载端始终保持**单路串行**以规避 B 站风控；本地转码默认开启 **2 个 `ffmpeg` 并发进程**（`audio.transcode_workers = 2`），下完一首立刻入后台队列转码并继续下下一首，主线程统一收口写 SQLite。在 NanoPi R4S（RK3399）等 6 核主机上，可将 `audio.transcode_workers` 调整为 `3` 或 `4` 进一步提升吞吐；如需逐首诊断瓶颈，可运行 `uv run python scripts/bench_audio_pipeline.py <BVID或URL> --compare-fast`。
 
 ---
 
