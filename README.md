@@ -110,10 +110,10 @@ cat ~/.config/bili/config.toml
 | `download.video.prefer_higher_bitrate` | `true` | 同档位同编码下是否优先高码率 |
 | `download.video.container` | `"mp4"` | 输出封装容器（`mp4` / `mkv`） |
 | `download.video.format_override` | `""` | 高级兜底：非空时直接透传 `yt-dlp` 原生格式表达式 |
-| `audio.output_format` | `"mp3"` | 默认高质量 MP3（做响度均衡）；设为 `"m4a"` 时零重编码无损封装 |
+| `audio.output_format` | `"mp3"` | 输出音频格式：`"mp3"` 或 `"m4a"`（开启 `loudnorm_enabled` 时两者均做响度均衡） |
 | `audio.mp3_quality` | `"vbr2"` | MP3 音质：`vbr0`–`vbr9` 或固定码率如 `"192k"` / `"320k"` |
-| `audio.loudnorm_enabled` | `true` | 仅在转码（`mp3`）时启用两遍线性 `loudnorm` 响度均衡 |
-| `audio.loudnorm_i` / `loudnorm_tp` / `loudnorm_lra` | `-14.0` / `-1.5` / `11.0` | 目标响度（LUFS）、真峰值上限（dBTP）与响度范围（LU） |
+| `audio.loudnorm_enabled` | `true` | 开启时 `mp3` 与 `m4a` 均启用快速响度均衡（`ebur128` + 线性增益/轻度限幅）；关闭时 `m4a` 走零重编码无损直拷 |
+| `audio.loudnorm_i` / `loudnorm_tp` / `loudnorm_lra` | `-14.0` / `-1.5` / `11.0` | 目标响度（LUFS）与峰值上限（dBTP）；`lra` 保留作配置兼容字段 |
 | `audio.embed_cover` / `embed_metadata` | `true` / `true` | MP3 与 M4A 均自动内嵌封面及标题 / UP 主 / 来源 / BVID 标签 |
 | `audio.rename.rules` / `custom_regex` | `["book_title", "brackets"]` / `""` | 文件名规整规则顺序：`book_title`（`《》`）、`brackets`（`()` / `（）`）、`regex`（`(?P<name>...)`） |
 | `danmaku.history_rate_limit_sec` | `1.5` | 历史弹幕单日请求最小间隔（秒），支持中断后断点续抓 |
@@ -289,7 +289,7 @@ src/bili/
 ├── api.py           # B 站 HTTP 客户端（限速、超时、退避重试）
 ├── auth.py          # 扫码登录、0600 凭证、状态自检与兜底模式
 ├── downloader.py    # yt-dlp 封装、格式降级、多分 P 子目录与同名保护
-├── audio.py         # 双路径音频提取、2-pass loudnorm / m4a、标签封面与规整
+├── audio.py         # 双路径音频提取、快速响度均衡（ebur128+volume）支持 mp3/m4a、标签与规整
 ├── danmaku.py       # 纯 Python Protobuf 解码、历史断点续抓、内存直出 ASS
 ├── migration.py     # downfav.list 幂等导入、存量对账认领、清单导出与断链路径重连
 ├── cli.py           # Typer + Rich 命令行入口与 TUI 路由

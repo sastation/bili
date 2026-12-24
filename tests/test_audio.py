@@ -13,8 +13,10 @@ from mutagen.mp4 import MP4
 
 from bili.audio import (
     AudioService,
+    build_fast_loudness_filter,
     convert_audio_file,
     extract_song_name,
+    parse_ebur128_summary,
     parse_mp3_quality_args,
     write_audio_tags,
 )
@@ -58,6 +60,33 @@ def _make_sample_mp4(dest: Path) -> Path:
 def test_parse_mp3_quality_args() -> None:
     assert parse_mp3_quality_args("vbr2") == ["-c:a", "libmp3lame", "-q:a", "2"]
     assert parse_mp3_quality_args("192k") == ["-c:a", "libmp3lame", "-b:a", "192k"]
+
+
+def test_parse_ebur128_summary_and_build_fast_loudness_filter() -> None:
+    sample = """
+[Parsed_ebur128_0 @ 0x1] Summary:
+
+  Integrated loudness:
+    I:         -21.6 LUFS
+    Threshold: -31.6 LUFS
+
+  Sample peak:
+    Peak:      -20.0 dBFS
+"""
+    assert parse_ebur128_summary(sample) == (-21.6, -20.0)
+    assert parse_ebur128_summary("no summary here") is None
+
+    # 1. 不超峰值 -> 纯线性 volume
+    assert build_fast_loudness_filter(-21.6, -20.0, target_i=-14.0, target_tp=-1.5) == (
+        "volume=7.60dB"
+    )
+    # 2. 放大后超峰值 -> volume + 轻度 alimiter 防破音
+    flt = build_fast_loudness_filter(-20.0, -3.0, target_i=-14.0, target_tp=-1.5)
+    assert flt is not None
+    assert flt.startswith("volume=6.00dB,alimiter=limit=")
+    assert flt.endswith(":level=false")
+    # 3. 纯静音 -> 返回 None，不拉爆底噪
+    assert build_fast_loudness_filter(-70.5, -90.0) is None
 
 
 def test_extract_song_name_rules() -> None:
@@ -265,3 +294,90 @@ def test_convert_audio_file_without_audio_stream_gives_friendly_error(tmp_path: 
             tmp_path / "out.mp3",
             AudioConfig(output_format="mp3", mp3_quality="vbr2"),
         )
+
+
+def _measure_lufs(audio_path: Path) -> float:
+    ffmpeg = shutil.which("ffmpeg")
+    assert ffmpeg is not None
+    proc = subprocess.run(
+        [
+            ffmpeg,
+            "-hide_banner",
+            "-i",
+            str(audio_path),
+            "-vn",
+            "-af",
+            "ebur128=peak=sample",
+            "-f",
+            "null",
+            "-",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    parsed = parse_ebur128_summary(proc.stderr)
+    assert parsed is not None
+    return parsed[0]
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="需要 ffmpeg")
+def test_fast_loudness_applies_to_both_mp3_and_m4a_when_enabled(tmp_path: Path) -> None:
+    ffmpeg = shutil.which("ffmpeg")
+    assert ffmpeg is not None
+    quiet_src = tmp_path / "quiet.mp4"
+    proc = subprocess.run(
+        [
+            ffmpeg,
+            "-hide_banner",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=1.5",
+            "-af",
+            "volume=-12dB",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            str(quiet_src),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    src_i = _measure_lufs(quiet_src)
+    assert src_i < -20.0
+
+    # 1. loudnorm_enabled=True 时 MP3 拉近至 -14 LUFS 附近
+    mp3_out = tmp_path / "norm.mp3"
+    convert_audio_file(
+        quiet_src,
+        mp3_out,
+        AudioConfig(output_format="mp3", mp3_quality="vbr2", loudnorm_enabled=True),
+    )
+    mp3_i = _measure_lufs(mp3_out)
+    assert -16.5 <= mp3_i <= -12.0
+
+    # 2. loudnorm_enabled=True 时 M4A 同样拉近至 -14 LUFS 附近
+    m4a_norm = tmp_path / "norm.m4a"
+    convert_audio_file(
+        quiet_src,
+        m4a_norm,
+        AudioConfig(output_format="m4a", loudnorm_enabled=True),
+    )
+    m4a_norm_i = _measure_lufs(m4a_norm)
+    assert -16.5 <= m4a_norm_i <= -12.0
+
+    # 3. loudnorm_enabled=False 时 M4A 走无损直拷，保留原低音量
+    m4a_copy = tmp_path / "copy.m4a"
+    convert_audio_file(
+        quiet_src,
+        m4a_copy,
+        AudioConfig(output_format="m4a", loudnorm_enabled=False),
+    )
+    m4a_copy_i = _measure_lufs(m4a_copy)
+    assert abs(m4a_copy_i - src_i) < 0.8

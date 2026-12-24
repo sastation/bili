@@ -1,8 +1,7 @@
-"""音频处理模块：双路径获取、ffmpeg 2-pass loudnorm / 无损 m4a、标签封面与可预览重命名。"""
+"""音频处理模块：双路径获取、快速响度均衡（ebur128+volume）支持 mp3/m4a、标签与规整。"""
 
 from __future__ import annotations
 
-import json
 import math
 import re
 import shutil
@@ -32,7 +31,11 @@ from bili.models import (
     VideoDetail,
 )
 
-LOUDNORM_JSON_RE = re.compile(r"\{[^{}]*\"input_i\"[^{}]*\}", re.DOTALL)
+EBUR128_SUMMARY_RE = re.compile(
+    r"Summary:.*?Integrated loudness:.*?I:\s*([+-]?\d+(?:\.\d+)?)\s*LUFS"
+    r".*?Sample peak:.*?Peak:\s*([+-]?\d+(?:\.\d+)?)\s*dBFS",
+    re.DOTALL,
+)
 BOOK_TITLE_RE = re.compile(r"《([^《》]+)》")
 BRACKETS_RE = re.compile(r"[（(]([^（）()]+)[)）]")
 AUDIO_EXTS = {".mp3", ".m4a", ".aac", ".flac", ".opus"}
@@ -78,30 +81,42 @@ def parse_mp3_quality_args(mp3_quality: str) -> list[str]:
     return ["-c:a", "libmp3lame", "-q:a", "2"]
 
 
-def parse_loudnorm_json(stderr_text: str) -> dict[str, str] | None:
-    matches = LOUDNORM_JSON_RE.findall(stderr_text)
+def parse_ebur128_summary(stderr_text: str) -> tuple[float, float] | None:
+    """从 ffmpeg ebur128=peak=sample 的 Summary 输出中解析 (I_LUFS, Peak_dBFS)。"""
+    matches = EBUR128_SUMMARY_RE.findall(stderr_text)
     if not matches:
         return None
+    raw_i, raw_peak = matches[-1]
     try:
-        parsed = json.loads(matches[-1])
+        measured_i = float(raw_i)
+        peak_dbfs = float(raw_peak)
     except ValueError:
         return None
-    if not isinstance(parsed, dict):
+    if not (math.isfinite(measured_i) and math.isfinite(peak_dbfs)):
         return None
-    return {str(k): str(v) for k, v in parsed.items()}
+    return measured_i, peak_dbfs
 
 
-def _is_finite_measurement(stats: dict[str, str]) -> bool:
-    for key in ("input_i", "input_tp", "input_lra", "input_thresh", "target_offset"):
-        val_str = stats.get(key)
-        if val_str is None:
-            return False
-        try:
-            if not math.isfinite(float(val_str)):
-                return False
-        except ValueError:
-            return False
-    return True
+def build_fast_loudness_filter(
+    measured_i: float,
+    peak_dbfs: float,
+    *,
+    target_i: float = -14.0,
+    target_tp: float = -1.5,
+    max_gain_db: float = 24.0,
+) -> str | None:
+    """根据 ebur128 测量值构建快速 volume (+ 必要时轻度 alimiter) 滤镜表达式。"""
+    if not (math.isfinite(measured_i) and math.isfinite(peak_dbfs)) or measured_i <= -70.0:
+        return None
+    gain_db = max(-max_gain_db, min(max_gain_db, target_i - measured_i))
+    if abs(gain_db) < 0.1 and peak_dbfs <= target_tp:
+        return None
+    if peak_dbfs + gain_db > target_tp:
+        limit_linear = max(0.0625, min(1.0, 10 ** (target_tp / 20.0)))
+        if abs(gain_db) >= 0.1:
+            return f"volume={gain_db:.2f}dB,alimiter=limit={limit_linear:.4f}:level=false"
+        return f"alimiter=limit={limit_linear:.4f}:level=false"
+    return f"volume={gain_db:.2f}dB"
 
 
 def _run_ffmpeg(args: list[str]) -> subprocess.CompletedProcess[str]:
@@ -124,7 +139,7 @@ def convert_audio_file(
     output_format_override: str | None = None,
     on_progress: ProgressCallback | None = None,
 ) -> Path:
-    """将源音视频文件提取/转换为目标 MP3（2-pass loudnorm）或无损 M4A。"""
+    """将源音视频文件提取/转换为 MP3 或 M4A；开启 loudnorm 时两者均做快速响度均衡。"""
     ffmpeg = check_ffmpeg()
     fmt = (output_format_override or audio_cfg.output_format).lower()
     if fmt not in {"mp3", "m4a"}:
@@ -134,8 +149,8 @@ def convert_audio_file(
     tmp_dst = dst_path.with_name(f".{dst_path.name}.part.{fmt}")
 
     try:
-        if fmt == "m4a":
-            # 原格式无损封装：零重编码，不执行 loudnorm
+        if fmt == "m4a" and not audio_cfg.loudnorm_enabled:
+            # 关闭响度均衡时，M4A 保持零重编码无损直拷
             cmd = [
                 ffmpeg,
                 "-hide_banner",
@@ -155,14 +170,8 @@ def convert_audio_file(
                     )
                 raise ExternalToolError(f"ffmpeg 封装 m4a 失败：{proc.stderr.strip()[-400:]}")
         else:
-            codec_args = parse_mp3_quality_args(audio_cfg.mp3_quality)
+            af_expr: str | None = None
             if audio_cfg.loudnorm_enabled:
-                ln_base = (
-                    f"I={audio_cfg.loudnorm_i}:"
-                    f"TP={audio_cfg.loudnorm_tp}:"
-                    f"LRA={audio_cfg.loudnorm_lra}"
-                )
-                # Pass 1：测量真实响度参数
                 pass1_cmd = [
                     ffmpeg,
                     "-hide_banner",
@@ -170,63 +179,56 @@ def convert_audio_file(
                     str(src_path),
                     "-vn",
                     "-af",
-                    f"loudnorm={ln_base}:print_format=json",
+                    "ebur128=peak=sample",
                     "-f",
                     "null",
                     "-",
                 ]
                 p1 = _run_ffmpeg(pass1_cmd)
-                stats = parse_loudnorm_json(p1.stderr) if p1.returncode == 0 else None
-
-                if stats and _is_finite_measurement(stats):
-                    ln_pass2 = (
-                        f"loudnorm={ln_base}:"
-                        f"measured_I={stats['input_i']}:"
-                        f"measured_TP={stats['input_tp']}:"
-                        f"measured_LRA={stats['input_lra']}:"
-                        f"measured_thresh={stats['input_thresh']}:"
-                        f"offset={stats['target_offset']}:"
-                        "linear=true"
+                if p1.returncode != 0 and "does not contain any stream" in p1.stderr.lower():
+                    raise ExternalToolError(
+                        f"源文件不含音频轨（可能为无音轨/静音分 P）：{src_path.name}"
                     )
-                else:
+                measured = parse_ebur128_summary(p1.stderr) if p1.returncode == 0 else None
+                if measured is None or measured[0] <= -70.0:
                     _emit(
                         on_progress,
                         "audio",
-                        f"响度测量值异常（如纯静音），回退单遍 loudnorm：{src_path.name}",
+                        f"响度测量值异常（如纯静音），跳过响度调整：{src_path.name}",
                         level="warning",
                     )
-                    ln_pass2 = f"loudnorm={ln_base}"
+                else:
+                    af_expr = build_fast_loudness_filter(
+                        measured[0],
+                        measured[1],
+                        target_i=audio_cfg.loudnorm_i,
+                        target_tp=audio_cfg.loudnorm_tp,
+                    )
 
-                pass2_cmd = [
-                    ffmpeg,
-                    "-hide_banner",
-                    "-y",
-                    "-i",
-                    str(src_path),
-                    "-vn",
-                    "-af",
-                    ln_pass2,
-                    *codec_args,
-                    str(tmp_dst),
-                ]
+            if fmt == "mp3":
+                codec_args = parse_mp3_quality_args(audio_cfg.mp3_quality)
             else:
-                pass2_cmd = [
-                    ffmpeg,
-                    "-hide_banner",
-                    "-y",
-                    "-i",
-                    str(src_path),
-                    "-vn",
-                    *codec_args,
-                    str(tmp_dst),
-                ]
+                codec_args = ["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"]
+
+            pass2_cmd = [
+                ffmpeg,
+                "-hide_banner",
+                "-y",
+                "-i",
+                str(src_path),
+                "-vn",
+            ]
+            if af_expr:
+                pass2_cmd.extend(["-af", af_expr])
+            pass2_cmd.extend([*codec_args, str(tmp_dst)])
+
             p2 = _run_ffmpeg(pass2_cmd)
             if p2.returncode != 0:
                 if "does not contain any stream" in p2.stderr.lower():
                     raise ExternalToolError(
                         f"源文件不含音频轨（可能为无音轨/静音分 P）：{src_path.name}"
                     )
-                raise ExternalToolError(f"ffmpeg 转换 mp3 失败：{p2.stderr.strip()[-400:]}")
+                raise ExternalToolError(f"ffmpeg 转换 {fmt} 失败：{p2.stderr.strip()[-400:]}")
 
         tmp_dst.replace(dst_path)
     finally:
