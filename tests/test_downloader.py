@@ -105,9 +105,9 @@ def test_build_video_format_options() -> None:
     cfg_ov = VideoDownloadConfig(format_override="bestvideo[height<=480]+bestaudio")
     assert build_video_format_options(cfg_ov)["format"] == "bestvideo[height<=480]+bestaudio"
 
-    # 纯音频模式绝不选视频流
+    # 纯音频模式绝不选无音轨视频流
     audio_opts = build_video_format_options(cfg, audio_only=True)
-    assert audio_opts["format"] == "ba/bestaudio/best"
+    assert audio_opts["format"] == "ba/best[acodec!=none]"
     assert "merge_output_format" not in audio_opts
 
 
@@ -164,7 +164,7 @@ def test_sync_favorite_skips_invalid_existing_ignored_and_dry_run(
     # 4. 纯音频下载不受 video_status=downloaded 影响
     audio_summary = dl.download_target("BV1good00001", pages_spec="1", audio_only=True)
     assert audio_summary.downloaded == 1
-    assert calls[-1]["opts"]["format"] == "ba/bestaudio/best"
+    assert calls[-1]["opts"]["format"] == "ba/best[acodec!=none]"
 
 
 class _MultipartFakeApi:
@@ -354,3 +354,56 @@ def test_progress_events_and_ytdlp_hook_throttling(
     sync_msgs = [e.message for e in sync_events]
     assert any("正在处理第 1 个，共 1 个：BV1prog000003" in m for m in sync_msgs)
     assert any("分 P（第 1 个，共 3 个）：一" in m for m in sync_msgs)
+
+
+def test_post_audio_hook_failure_isolated_and_cleans_temp_file(
+    app_config: AppConfig, db: MediaDatabase
+) -> None:
+    from bili.models import ExternalToolError
+
+    detail_2p = VideoDetail(
+        bvid="BV1iso0000002",
+        title="隔离测试合集",
+        uploader="UP主",
+        duration_sec=120,
+        pages=[
+            VideoPageInfo(page=1, cid=1, part_title="坏分P", duration_sec=60),
+            VideoPageInfo(page=2, cid=2, part_title="好分P", duration_sec=60),
+        ],
+    )
+    seen_pages: list[int] = []
+
+    def _hook(
+        bvid: str,
+        page: int,
+        src_path: Path | None,
+        detail: VideoDetail | None,
+        on_progress: Any,
+    ) -> None:
+        seen_pages.append(page)
+        if page == 1:
+            raise ExternalToolError("源文件不含音频轨（可能为无音轨/静音分 P）")
+        assert src_path is not None and src_path.exists()
+        dst = app_config.audio_path / f"{bvid}_p{page}.mp3"
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        src_path.replace(dst)
+        db.update_audio_status(bvid, page, "downloaded", app_config.to_rel_path(dst), "mp3")
+
+    calls: list[dict[str, Any]] = []
+    dl = Downloader(
+        app_config,
+        db,
+        _MultipartFakeApi(detail_2p),  # type: ignore[arg-type]
+        _FakeAuth(),  # type: ignore[arg-type]
+        yt_dlp_factory=lambda opts: _FakeYdl(opts, calls),
+        post_audio_hook=_hook,
+    )
+    summary = dl.download_target("BV1iso0000002", audio_only=True)
+    assert seen_pages == [1, 2]
+    assert summary.failed == 1
+    assert summary.downloaded == 1
+    assert len(summary.errors) == 1
+    assert db.get_item("BV1iso0000002", 1).audio_status == "failed"  # type: ignore[union-attr]
+    assert db.get_item("BV1iso0000002", 2).audio_status == "downloaded"  # type: ignore[union-attr]
+    assert not (app_config.storage_root / ".tmp_audio" / "BV1iso0000002_p1.m4a").exists()
+    assert (app_config.audio_path / "BV1iso0000002_p2.mp3").exists()

@@ -149,6 +149,10 @@ def convert_audio_file(
             ]
             proc = _run_ffmpeg(cmd)
             if proc.returncode != 0:
+                if "does not contain any stream" in proc.stderr.lower():
+                    raise ExternalToolError(
+                        f"源文件不含音频轨（可能为无音轨/静音分 P）：{src_path.name}"
+                    )
                 raise ExternalToolError(f"ffmpeg 封装 m4a 失败：{proc.stderr.strip()[-400:]}")
         else:
             codec_args = parse_mp3_quality_args(audio_cfg.mp3_quality)
@@ -218,6 +222,10 @@ def convert_audio_file(
                 ]
             p2 = _run_ffmpeg(pass2_cmd)
             if p2.returncode != 0:
+                if "does not contain any stream" in p2.stderr.lower():
+                    raise ExternalToolError(
+                        f"源文件不含音频轨（可能为无音轨/静音分 P）：{src_path.name}"
+                    )
                 raise ExternalToolError(f"ffmpeg 转换 mp3 失败：{p2.stderr.strip()[-400:]}")
 
         tmp_dst.replace(dst_path)

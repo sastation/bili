@@ -230,3 +230,38 @@ def test_audio_mirrors_multipart_subdir_for_extract_and_hook(
     assert hook_mp4.tags["\xa9nam"] == ["约定"]
     assert "\xa9alb" not in hook_mp4.tags
     assert "covr" not in hook_mp4.tags
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="需要 ffmpeg")
+def test_convert_audio_file_without_audio_stream_gives_friendly_error(tmp_path: Path) -> None:
+    from bili.models import ExternalToolError
+
+    ffmpeg = shutil.which("ffmpeg")
+    assert ffmpeg is not None
+    video_only = tmp_path / "silent_video_only.mp4"
+    proc = subprocess.run(
+        [
+            ffmpeg,
+            "-hide_banner",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=64x64:d=0.5",
+            "-c:v",
+            "libx264",
+            "-an",
+            str(video_only),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+    with pytest.raises(ExternalToolError, match="源文件不含音频轨"):
+        convert_audio_file(
+            video_only,
+            tmp_path / "out.mp3",
+            AudioConfig(output_format="mp3", mp3_quality="vbr2"),
+        )

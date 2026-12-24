@@ -131,7 +131,7 @@ def build_video_format_options(
     """将配置与单次覆盖参数编译为 yt-dlp 格式选项（支持自动降级回退）。"""
     if audio_only:
         return {
-            "format": "ba/bestaudio/best",
+            "format": "ba/best[acodec!=none]",
             "format_sort": ["abr", "acodec:aac"],
         }
 
@@ -501,7 +501,28 @@ class Downloader:
             video_file = self.config.resolve_rel_path(existing.video_rel_path)
             if video_file.exists() and self.post_audio_hook:
                 _emit(on_progress, "audio", f"检测到本地视频，直接提取音频：{bvid} (P{page})")
-                self.post_audio_hook(bvid, page, None, detail, on_progress)
+                try:
+                    self.post_audio_hook(bvid, page, None, detail, on_progress)
+                except Exception as exc:
+                    self.db.update_audio_status(bvid, page, "failed")
+                    _emit(
+                        on_progress,
+                        "audio",
+                        f"音频提取失败 {bvid} (P{page})：{exc}",
+                        level="error",
+                    )
+                    return (
+                        DownloadPlanItem(
+                            bvid=bvid,
+                            page=page,
+                            title=display_title,
+                            uploader=uploader,
+                            action="download",
+                            reason=f"音频提取失败：{exc}",
+                        ),
+                        False,
+                        f"{bvid} (P{page}): {exc}",
+                    )
                 updated = self.db.get_item(bvid, page)
                 return (
                     DownloadPlanItem(
@@ -585,7 +606,29 @@ class Downloader:
         downloaded_path = _extract_downloaded_path(info)
         if audio_only:
             if self.post_audio_hook and downloaded_path is not None:
-                self.post_audio_hook(bvid, page, downloaded_path, detail, on_progress)
+                try:
+                    self.post_audio_hook(bvid, page, downloaded_path, detail, on_progress)
+                except Exception as exc:
+                    downloaded_path.unlink(missing_ok=True)
+                    self.db.update_audio_status(bvid, page, "failed")
+                    _emit(
+                        on_progress,
+                        "audio",
+                        f"音频处理失败 {bvid} (P{page})：{exc}",
+                        level="error",
+                    )
+                    return (
+                        DownloadPlanItem(
+                            bvid=bvid,
+                            page=page,
+                            title=display_title,
+                            uploader=uploader,
+                            action="download",
+                            reason=f"音频处理失败：{exc}",
+                        ),
+                        False,
+                        f"{bvid} (P{page}): {exc}",
+                    )
             elif downloaded_path is not None:
                 final_path = page_dir / f"{safe_stem}{downloaded_path.suffix}"
                 if downloaded_path != final_path:
@@ -617,9 +660,26 @@ class Downloader:
         _emit(on_progress, "download", f"下载完成：{display_title}", level="success")
 
         if write_danmaku and self.post_danmaku_hook:
-            self.post_danmaku_hook(bvid, page, on_progress)
+            try:
+                self.post_danmaku_hook(bvid, page, on_progress)
+            except Exception as exc:
+                _emit(
+                    on_progress,
+                    "danmaku",
+                    f"弹幕抓取失败 {bvid} (P{page})：{exc}",
+                    level="warning",
+                )
         if extract_audio and self.post_audio_hook:
-            self.post_audio_hook(bvid, page, None, detail, on_progress)
+            try:
+                self.post_audio_hook(bvid, page, None, detail, on_progress)
+            except Exception as exc:
+                self.db.update_audio_status(bvid, page, "failed")
+                _emit(
+                    on_progress,
+                    "audio",
+                    f"音频提取失败 {bvid} (P{page})：{exc}",
+                    level="error",
+                )
 
         return (
             DownloadPlanItem(
