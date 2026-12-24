@@ -320,3 +320,12 @@ class TagPlan:
     entries: list[TagEntry] = field(default_factory=list)
     scanned: int = 0
     offline: bool = False
+
+
+@dataclass(slots=True)
+class TagApplyResult:
+    """音频标签批量写入结果统计。"""
+
+    updated: int = 0
+    failed: int = 0
+    errors: list[str] = field(default_factory=list)

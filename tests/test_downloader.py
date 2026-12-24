@@ -407,3 +407,59 @@ def test_post_audio_hook_failure_isolated_and_cleans_temp_file(
     assert db.get_item("BV1iso0000002", 2).audio_status == "downloaded"  # type: ignore[union-attr]
     assert not (app_config.storage_root / ".tmp_audio" / "BV1iso0000002_p1.m4a").exists()
     assert (app_config.audio_path / "BV1iso0000002_p2.mp3").exists()
+
+
+def test_unexpected_page_error_and_post_hooks_do_not_abort_batch(
+    app_config: AppConfig, db: MediaDatabase
+) -> None:
+    detail_2p = VideoDetail(
+        bvid="BV1errList001",
+        title="容错合集",
+        uploader="UP主",
+        duration_sec=120,
+        pages=[
+            VideoPageInfo(page=1, cid=1, part_title="坏分P1", duration_sec=60),
+            VideoPageInfo(page=2, cid=2, part_title="好分P2", duration_sec=60),
+        ],
+    )
+    calls: list[dict[str, Any]] = []
+
+    def _bad_dm(bvid: str, page: int, cb: Any) -> None:
+        if page == 2:
+            raise RuntimeError("弹幕接口临时故障")
+
+    def _bad_audio(
+        bvid: str, page: int, src: Path | None, detail: VideoDetail | None, cb: Any
+    ) -> None:
+        if page == 2:
+            raise RuntimeError("音频转码模拟异常")
+
+    dl = Downloader(
+        app_config,
+        db,
+        _MultipartFakeApi(detail_2p),  # type: ignore[arg-type]
+        _FakeAuth(),  # type: ignore[arg-type]
+        yt_dlp_factory=lambda opts: _FakeYdl(opts, calls),
+        post_danmaku_hook=_bad_dm,
+        post_audio_hook=_bad_audio,
+    )
+    orig = dl._download_single_page
+
+    def _flaky_single_page(**kwargs: Any) -> Any:
+        if kwargs["page"] == 1:
+            raise OSError("模拟磁盘只读异常")
+        return orig(**kwargs)
+
+    dl._download_single_page = _flaky_single_page  # type: ignore[method-assign]
+    summary = dl.download_target(
+        "BV1errList001",
+        write_danmaku=True,
+        extract_audio=True,
+    )
+    assert summary.failed == 1
+    assert summary.downloaded == 1
+    assert db.get_item("BV1errList001", 1).video_status == "failed"  # type: ignore[union-attr]
+    assert db.get_item("BV1errList001", 2).video_status == "downloaded"  # type: ignore[union-attr]
+    assert any("坏分P1" in e and "模拟磁盘只读异常" in e for e in summary.errors)
+    assert any("联动弹幕" in e and "弹幕接口临时故障" in e for e in summary.errors)
+    assert any("联动抽音频" in e and "音频转码模拟异常" in e for e in summary.errors)

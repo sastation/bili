@@ -79,3 +79,25 @@ def test_cli_lib_relink_preview_and_apply(tmp_path: Path) -> None:
     assert "已重置缺失记录 1 条" in res_clean.stdout
     with MediaDatabase(cfg.db_path) as db:
         assert db.get_item("BV1cliMissing", 1) is None
+
+
+def test_cli_print_download_summary_lists_errors(capsys: object) -> None:
+    from bili.cli import _print_download_summary
+    from bili.models import DownloadSummary
+
+    # 无失败项时不输出“失败明细”
+    _print_download_summary(DownloadSummary(downloaded=2, skipped=1, failed=0, errors=[]))
+    out_ok = capsys.readouterr().out  # type: ignore[attr-defined]
+    assert "失败明细" not in out_ok
+
+    # 有失败项时按编号列出全部明细
+    _print_download_summary(
+        DownloadSummary(
+            downloaded=1,
+            failed=1,
+            errors=["BV1abc (P3) 示例曲目：源文件不含音频轨"],
+        )
+    )
+    out_err = capsys.readouterr().out  # type: ignore[attr-defined]
+    assert "失败明细" in out_err
+    assert "1. BV1abc (P3) 示例曲目：源文件不含音频轨" in out_err

@@ -66,6 +66,18 @@ def _print_progress(event: ProgressEvent) -> None:
     console.print(f"[{color}]{event.message}[/{color}]")
 
 
+def _print_error_list(
+    errors: list[str],
+    *,
+    title: str = "失败明细（可按以下清单手工处理）",
+) -> None:
+    if not errors:
+        return
+    console.print(f"[bold red]{title}（共 {len(errors)} 项）：[/bold red]")
+    for idx, err in enumerate(errors, start=1):
+        console.print(f"[red]  {idx}. {err}[/red]")
+
+
 def _print_download_summary(summary: DownloadSummary) -> None:
     title = "下载计划预览（dry-run）" if summary.dry_run else "下载任务完成"
     table = Table(title=title)
@@ -84,6 +96,7 @@ def _print_download_summary(summary: DownloadSummary) -> None:
         f"汇总：下载={summary.downloaded}，跳过={summary.skipped}"
         f"（失效={summary.invalid}），失败={summary.failed}"
     )
+    _print_error_list(summary.errors)
 
 
 @app.callback(invoke_without_command=True)
@@ -349,6 +362,7 @@ def cmd_audio_extract(
         f"[green]提取完成：[/green]成功 {result.processed}，跳过 {result.skipped}，"
         f"失败 {result.failed}"
     )
+    _print_error_list(result.errors)
 
 
 @audio_app.command("rename")
@@ -440,8 +454,9 @@ def cmd_audio_tag(
             f"已一致 {unchanged}，未匹配 {unmatched}"
         )
         if apply:
-            updated, failed = svc.apply_tags(plan, force=force, on_progress=_print_progress)
-            console.print(f"[green]写入完成：[/green]成功 {updated}，失败 {failed}")
+            res = svc.apply_tags(plan, force=force, on_progress=_print_progress)
+            console.print(f"[green]写入完成：[/green]成功 {res.updated}，失败 {res.failed}")
+            _print_error_list(res.errors)
         else:
             console.print(
                 f"[yellow]预览模式未改动磁盘：[/yellow]待写入 {matched} 个，确认后请加 --apply。"

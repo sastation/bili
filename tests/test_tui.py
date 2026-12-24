@@ -345,6 +345,40 @@ def test_tui_quit_confirmation_while_task_running(app_config: AppConfig, db: Med
     ctx.api.close()
 
 
+def test_tui_fav_sync_logs_error_list_at_end(app_config: AppConfig, db: MediaDatabase) -> None:
+    from textual.widgets import RichLog
+
+    from bili.models import DownloadSummary
+
+    class _ErrDownloader(Downloader):
+        def sync_favorite(self, fav_name_or_id: str, **kwargs):  # type: ignore[override]
+            return DownloadSummary(
+                downloaded=2,
+                skipped=0,
+                failed=1,
+                errors=["BV1bad00001 (P3) 坏分P：源文件不含音频轨"],
+            )
+
+    ctx = _make_ctx(app_config, db)
+    ctx.downloader = _ErrDownloader(app_config, db, ctx.api, ctx.auth)
+    tui = BiliApp(ctx)
+
+    async def _run() -> None:
+        async with tui.run_test(size=(120, 40)) as pilot:
+            await pilot.press("2")
+            tui.query_one("#fav-input", Input).value = "经典歌曲"
+            await pilot.click("#btn-fav-sync")
+            await tui.workers.wait_for_complete()
+            await pilot.pause(0.1)
+            log_text = "\n".join(line.text for line in tui.query_one("#log-panel", RichLog).lines)
+            assert "失败明细" in log_text
+            assert "1. BV1bad00001 (P3) 坏分P：源文件不含音频轨" in log_text
+            await pilot.press("q")
+
+    asyncio.run(_run())
+    ctx.api.close()
+
+
 def test_cli_routes_no_args_and_tui_subcommand() -> None:
     with patch("bili.tui.launch_tui") as mock_launch:
         res1 = runner.invoke(app, [])

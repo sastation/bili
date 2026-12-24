@@ -264,8 +264,8 @@ def test_tag_service_e2e_cleans_to_id3v23_and_preserves_bvid(
         assert cur_b == "BV1keepBvid12"
 
         # 2. 确认写入后变为精简 ID3v2.3：仅 TIT2 + TPE1 + 保留 TXXX:BVID，无 TALB / APIC
-        updated, failed = svc.apply_tags(plan)
-        assert (updated, failed) == (1, 0)
+        res = svc.apply_tags(plan)
+        assert (res.updated, res.failed, res.errors) == (1, 0, [])
         new_id3 = ID3(mp3)
         assert new_id3.version == (2, 3, 0)
         assert str(new_id3["TIT2"]) == "晴天"
@@ -277,6 +277,32 @@ def test_tag_service_e2e_cleans_to_id3v23_and_preserves_bvid(
         # 3. 再次预览自动识别为 unchanged（幂等）
         plan2 = svc.plan_tags()
         assert plan2.entries[0].status == "unchanged"
+
+        # 4. 混合存在/缺失条目时跳过失败项并收集 errors 明细
+        from bili.models import TagEntry, TagPlan
+
+        mixed_plan = TagPlan(
+            scanned=2,
+            entries=[
+                TagEntry(
+                    rel_path="audio/经典歌曲/不存在.mp3",
+                    new_title="不存在",
+                    new_artist="歌手",
+                    status="matched",
+                ),
+                TagEntry(
+                    rel_path=app_config.to_rel_path(mp3),
+                    new_title="晴天",
+                    new_artist="周杰伦",
+                    status="matched",
+                ),
+            ],
+        )
+        res_mixed = svc.apply_tags(mixed_plan)
+        assert res_mixed.updated == 1
+        assert res_mixed.failed == 1
+        assert len(res_mixed.errors) == 1
+        assert "不存在.mp3" in res_mixed.errors[0]
     finally:
         lookup.close()
 

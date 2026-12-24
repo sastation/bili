@@ -714,6 +714,18 @@ class BiliApp(App[None]):
         }.get(level, "white")
         self.query_one("#log-panel", RichLog).write(f"[{color}]{message}[/{color}]")
 
+    def log_error_list(
+        self,
+        errors: list[str],
+        *,
+        title: str = "失败明细（可按以下清单手工处理）",
+    ) -> None:
+        if not errors:
+            return
+        self.log_msg("error", f"━━ {title}（共 {len(errors)} 项）━━")
+        for idx, err in enumerate(errors, start=1):
+            self.log_msg("error", f"  {idx}. {err}")
+
     def _emit_from_worker(self, event: ProgressEvent) -> None:
         self.call_from_thread(self.log_msg, event.level, event.message)
 
@@ -1041,11 +1053,15 @@ class BiliApp(App[None]):
                 extract_audio=ext_audio or None,
                 on_progress=self._emit_from_worker,
             )
-            self.call_from_thread(
-                self.log_msg,
-                "success",
-                f"同步完成：下载={summary.downloaded} 跳过={summary.skipped} 失败={summary.failed}",
+            level = "warning" if summary.errors else "success"
+            msg = (
+                f"同步完成：下载={summary.downloaded} 跳过={summary.skipped} "
+                f"失败={summary.failed}"
             )
+            if summary.errors and summary.failed == 0:
+                msg += f"（另有 {len(summary.errors)} 项联动异常）"
+            self.call_from_thread(self.log_msg, level, msg)
+            self.call_from_thread(self.log_error_list, summary.errors)
         except (BiliError, ValueError) as exc:
             self.call_from_thread(self.log_msg, "error", f"同步失败：{exc}")
         finally:
@@ -1077,11 +1093,15 @@ class BiliApp(App[None]):
                 out_subdir=subdir,
                 on_progress=self._emit_from_worker,
             )
-            self.call_from_thread(
-                self.log_msg,
-                "success",
-                f"任务完成：下载={summary.downloaded} 跳过={summary.skipped} 失败={summary.failed}",
+            level = "warning" if summary.errors else "success"
+            msg = (
+                f"任务完成：下载={summary.downloaded} 跳过={summary.skipped} "
+                f"失败={summary.failed}"
             )
+            if summary.errors and summary.failed == 0:
+                msg += f"（另有 {len(summary.errors)} 项联动异常）"
+            self.call_from_thread(self.log_msg, level, msg)
+            self.call_from_thread(self.log_error_list, summary.errors)
         except (BiliError, ValueError) as exc:
             self.call_from_thread(self.log_msg, "error", f"下载失败：{exc}")
         finally:
@@ -1101,9 +1121,10 @@ class BiliApp(App[None]):
             )
             self.call_from_thread(
                 self.log_msg,
-                "success",
+                "warning" if res.errors else "success",
                 f"音频提取完成：成功={res.processed} 跳过={res.skipped} 失败={res.failed}",
             )
+            self.call_from_thread(self.log_error_list, res.errors)
         except BiliError as exc:
             self.call_from_thread(self.log_msg, "error", f"音频提取失败：{exc}")
         finally:
@@ -1205,15 +1226,14 @@ class BiliApp(App[None]):
             if not plan:
                 self.call_from_thread(self.log_msg, "warning", "请先点击“预览音频标签”。")
                 return
-            updated, failed = self.ctx.tagger.apply_tags(
-                plan, on_progress=self._emit_from_worker
-            )
+            res = self.ctx.tagger.apply_tags(plan, on_progress=self._emit_from_worker)
             self._last_tag_plan = None
             self.call_from_thread(
                 self.log_msg,
-                "success",
-                f"标签写入完成（ID3v2.3）：成功 {updated}，失败 {failed}",
+                "warning" if res.errors else "success",
+                f"标签写入完成（ID3v2.3）：成功 {res.updated}，失败 {res.failed}",
             )
+            self.call_from_thread(self.log_error_list, res.errors)
         except BiliError as exc:
             self.call_from_thread(self.log_msg, "error", f"标签写入失败：{exc}")
         finally:

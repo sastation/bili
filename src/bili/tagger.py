@@ -14,7 +14,14 @@ import httpx
 from bili.audio import read_audio_tags, write_audio_tags
 from bili.config import AppConfig
 from bili.db import MediaDatabase
-from bili.models import ConfigError, ProgressCallback, ProgressEvent, TagEntry, TagPlan
+from bili.models import (
+    ConfigError,
+    ProgressCallback,
+    ProgressEvent,
+    TagApplyResult,
+    TagEntry,
+    TagPlan,
+)
 
 TAGGABLE_EXTS = {".mp3", ".m4a"}
 
@@ -925,15 +932,14 @@ class TagService:
         *,
         force: bool = False,
         on_progress: ProgressCallback | None = None,
-    ) -> tuple[int, int]:
+    ) -> TagApplyResult:
         """按预览计划写入精简 ID3v2.3 标签（仅歌名 + 歌手名 + 保留隐藏 BVID）。"""
         targets = [
             e
             for e in plan.entries
             if e.status == "matched" or (force and e.status == "unchanged" and e.new_title)
         ]
-        updated = 0
-        failed = 0
+        result = TagApplyResult()
         for idx, entry in enumerate(targets, start=1):
             fp = self._resolve_target_path(entry.rel_path)
             _emit(
@@ -944,7 +950,8 @@ class TagService:
                 total=len(targets),
             )
             if not fp.exists():
-                failed += 1
+                result.failed += 1
+                result.errors.append(f"{entry.rel_path}：文件不存在")
                 _emit(on_progress, "tag", f"文件不存在，跳过：{fp.name}", level="warning")
                 continue
             try:
@@ -955,8 +962,9 @@ class TagService:
                     bvid=entry.bvid,
                     clean=True,
                 )
-                updated += 1
+                result.updated += 1
             except Exception as exc:
-                failed += 1
+                result.failed += 1
+                result.errors.append(f"{entry.rel_path}：{exc}")
                 _emit(on_progress, "tag", f"写入标签失败 {fp.name}：{exc}", level="error")
-        return updated, failed
+        return result

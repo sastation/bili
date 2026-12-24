@@ -14,7 +14,6 @@ from bili.auth import AuthManager
 from bili.config import AppConfig, VideoDownloadConfig
 from bili.db import MediaDatabase
 from bili.models import (
-    ApiError,
     BiliError,
     DownloadPlanItem,
     DownloadSummary,
@@ -442,7 +441,9 @@ class Downloader:
         on_progress: ProgressCallback | None,
         total_pages: int = 1,
         duplicate_part_stems: set[str] | None = None,
+        extra_errors: list[str] | None = None,
     ) -> tuple[DownloadPlanItem, bool, str | None]:
+        label = part_title or title or bvid
         display_title = (
             f"{title} - P{page} {part_title}".strip()
             if part_title and page > 1
@@ -521,7 +522,7 @@ class Downloader:
                             reason=f"音频提取失败：{exc}",
                         ),
                         False,
-                        f"{bvid} (P{page}): {exc}",
+                        f"{bvid} (P{page}) {label}：{exc}",
                     )
                 updated = self.db.get_item(bvid, page)
                 return (
@@ -600,7 +601,7 @@ class Downloader:
                     reason=f"失败：{exc}",
                 ),
                 False,
-                f"{bvid} (P{page}): {exc}",
+                f"{bvid} (P{page}) {label}：{exc}",
             )
 
         downloaded_path = _extract_downloaded_path(info)
@@ -627,7 +628,7 @@ class Downloader:
                             reason=f"音频处理失败：{exc}",
                         ),
                         False,
-                        f"{bvid} (P{page}): {exc}",
+                        f"{bvid} (P{page}) {label}：{exc}",
                     )
             elif downloaded_path is not None:
                 final_path = page_dir / f"{safe_stem}{downloaded_path.suffix}"
@@ -663,6 +664,8 @@ class Downloader:
             try:
                 self.post_danmaku_hook(bvid, page, on_progress)
             except Exception as exc:
+                if extra_errors is not None:
+                    extra_errors.append(f"{bvid} (P{page}) {label} [联动弹幕]：{exc}")
                 _emit(
                     on_progress,
                     "danmaku",
@@ -674,6 +677,8 @@ class Downloader:
                 self.post_audio_hook(bvid, page, None, detail, on_progress)
             except Exception as exc:
                 self.db.update_audio_status(bvid, page, "failed")
+                if extra_errors is not None:
+                    extra_errors.append(f"{bvid} (P{page}) {label} [联动抽音频]：{exc}")
                 _emit(
                     on_progress,
                     "audio",
@@ -694,6 +699,80 @@ class Downloader:
             True,
             None,
         )
+
+    def _run_single_page_safe(
+        self,
+        *,
+        bvid: str,
+        page: int,
+        title: str,
+        part_title: str,
+        uploader: str,
+        out_dir: Path,
+        detail: VideoDetail | None,
+        audio_only: bool,
+        max_height: int | None,
+        dry_run: bool,
+        write_danmaku: bool,
+        extract_audio: bool,
+        on_progress: ProgressCallback | None,
+        total_pages: int = 1,
+        duplicate_part_stems: set[str] | None = None,
+        extra_errors: list[str] | None = None,
+    ) -> tuple[DownloadPlanItem, bool, str | None]:
+        """兜底包裹单分 P 处理，确保任何未预期异常都只记录并跳过，不中断整批任务。"""
+        try:
+            return self._download_single_page(
+                bvid=bvid,
+                page=page,
+                title=title,
+                part_title=part_title,
+                uploader=uploader,
+                out_dir=out_dir,
+                detail=detail,
+                audio_only=audio_only,
+                max_height=max_height,
+                dry_run=dry_run,
+                write_danmaku=write_danmaku,
+                extract_audio=extract_audio,
+                on_progress=on_progress,
+                total_pages=total_pages,
+                duplicate_part_stems=duplicate_part_stems,
+                extra_errors=extra_errors,
+            )
+        except Exception as exc:
+            label = part_title or title or bvid
+            display_title = (
+                f"{title} - P{page} {part_title}".strip()
+                if part_title and page > 1
+                else (title or bvid)
+            )
+            if not dry_run:
+                try:
+                    if audio_only:
+                        self.db.update_audio_status(bvid, page, "failed")
+                    else:
+                        self.db.update_video_status(bvid, page, "failed")
+                except Exception:
+                    pass
+            _emit(
+                on_progress,
+                "download",
+                f"处理异常跳过 {bvid} (P{page}) {label}：{exc}",
+                level="error",
+            )
+            return (
+                DownloadPlanItem(
+                    bvid=bvid,
+                    page=page,
+                    title=display_title,
+                    uploader=uploader,
+                    action="download",
+                    reason=f"失败：{exc}",
+                ),
+                False,
+                f"{bvid} (P{page}) {label}：{exc}",
+            )
 
     def sync_favorite(
         self,
@@ -772,8 +851,14 @@ class Downloader:
             if page_count > 1:
                 try:
                     detail = self.api.get_video_detail(bvid)
-                except ApiError:
+                except Exception as exc:
                     detail = None
+                    _emit(
+                        on_progress,
+                        "sync",
+                        f"获取分 P 详情失败，降级单条继续 {bvid}：{exc}",
+                        level="warning",
+                    )
 
             if detail and detail.pages:
                 total_pages = len(detail.pages)
@@ -800,7 +885,7 @@ class Downloader:
                         source_fav_id=folder.media_id,
                         source_fav_name=folder.title,
                     )
-                    item, ok, err = self._download_single_page(
+                    item, ok, err = self._run_single_page_safe(
                         bvid=bvid,
                         page=pinfo.page,
                         title=detail.title or title,
@@ -816,6 +901,7 @@ class Downloader:
                         on_progress=on_progress,
                         total_pages=total_pages,
                         duplicate_part_stems=dup_stems,
+                        extra_errors=summary.errors,
                     )
                     self._record_summary(summary, item, ok, err)
             else:
@@ -829,7 +915,7 @@ class Downloader:
                     source_fav_id=folder.media_id,
                     source_fav_name=folder.title,
                 )
-                item, ok, err = self._download_single_page(
+                item, ok, err = self._run_single_page_safe(
                     bvid=bvid,
                     page=1,
                     title=title,
@@ -844,6 +930,7 @@ class Downloader:
                     extract_audio=do_audio,
                     on_progress=on_progress,
                     total_pages=page_count,
+                    extra_errors=summary.errors,
                 )
                 self._record_summary(summary, item, ok, err)
 
@@ -912,7 +999,7 @@ class Downloader:
                 duration_sec=(pinfo.duration_sec if pinfo else detail.duration_sec) or None,
                 cover_url=detail.cover_url,
             )
-            item, ok, err = self._download_single_page(
+            item, ok, err = self._run_single_page_safe(
                 bvid=detail.bvid,
                 page=page_num,
                 title=detail.title,
@@ -928,6 +1015,7 @@ class Downloader:
                 on_progress=on_progress,
                 total_pages=total_pages,
                 duplicate_part_stems=dup_stems,
+                extra_errors=summary.errors,
             )
             self._record_summary(summary, item, ok, err)
 
