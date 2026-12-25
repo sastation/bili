@@ -161,16 +161,88 @@ _DASH_SPLIT_RE = re.compile(r"\s*[-–—－]\s*")
 _ENGLISH_WITH_CN_SUFFIX_RE = re.compile(
     r"^([A-Za-z0-9'’\s,\.&!\?\-]+?)\s+([\u4e00-\u9fff].*)$"
 )
+POP_ARTIST_ALIASES: dict[str, str] = {
+    "a妹": "Ariana Grande",
+    "a神": "Avicii",
+    "霉霉": "Taylor Swift",
+    "断眉": "Charlie Puth",
+    "黄老板": "Ed Sheeran",
+    "火星哥": "Bruno Mars",
+    "大烟鬼": "The Chainsmokers",
+    "烟鬼": "The Chainsmokers",
+    "盆栽": "The Weeknd",
+    "棉花糖": "Marshmello",
+    "梦龙": "Imagine Dragons",
+    "魔力红": "Maroon 5",
+    "马老五": "Maroon 5",
+    "阿呆": "Adele",
+    "艾薇儿": "Avril Lavigne",
+    "水果姐": "Katy Perry",
+    "果姐": "Katy Perry",
+    "姆爷": "Eminem",
+    "小破团": "One Direction",
+    "酷玩": "Coldplay",
+    "萌德": "Shawn Mendes",
+    "傻脸娜": "Selena Gomez",
+    "钱婆": "Kesha",
+    "凯莎": "Kesha",
+    "骚姆": "Sam Smith",
+    "骚当": "Adam Levine",
+    "麦粒": "Miley Cyrus",
+    "麻辣鸡": "Nicki Minaj",
+    "结石姐": "Jessie J",
+    "海狸": "Justin Bieber",
+    "比伯": "Justin Bieber",
+    "粉妈": "P!nk",
+    "蛇叔": "DJ Snake",
+    "五美": "Fifth Harmony",
+    "共和": "OneRepublic",
+    "传奇哥": "John Legend",
+    "西装老婆": "Camila Cabello",
+    "卡妹": "Camila Cabello",
+    "马龙": "Post Malone",
+    "飞行员": "Twenty One Pilots",
+    "p叔": "Pitbull",
+    "大卤肉": "Jason Derulo",
+    "萌猴": "Zedd",
+    "绵羊": "Ellie Goulding",
+    "奶儿": "Niall Horan",
+    "胖妹": "Meghan Trainor",
+    "肉男": "Ronan Keating",
+    "大牙": "Daya",
+    "碧梨": "Billie Eilish",
+    "打雷姐": "Lana Del Rey",
+    "啪姐": "Dua Lipa",
+    "戳爷": "Troye Sivan",
+    "小马丁": "Martin Garrix",
+    "train乐队": "Train",
+    "大评论家": "The Script",
+    "小牛牛": "Ariana Grande",
+}
+
 _APOSTROPHE_HYPHEN_RE = re.compile(
-    r"\b(don|can|won|isn|aren|wasn|weren|didn|doesn|haven|hasn|hadn|wouldn|couldn|shouldn|ain)-t\b"
-    r"|\b(i)-m\b"
-    r"|\b(it|that|what|there|here|he|she|let|who|everyone|someone)-s\b"
-    r"|\b(you|we|they)-re\b"
-    r"|\b(i|you|we|they)-ve\b"
-    r"|\b(i|you|we|they|he|she|it)-ll\b"
-    r"|\b(i|you|we|they|he|she)-d\b",
+    r"\b(don|can|won|isn|aren|wasn|weren|didn|doesn|haven|hasn|hadn|wouldn|couldn|shouldn|ain)_?-t\b"
+    r"|\b(i)_?-m\b"
+    r"|\b(it|that|what|there|here|he|she|let|who|everyone|someone)_?-s\b"
+    r"|\b(you|we|they)_?-re\b"
+    r"|\b(i|you|we|they)_?-ve\b"
+    r"|\b(i|you|we|they|he|she|it)_?-ll\b"
+    r"|\b(i|you|we|they|he|she)_?-d\b",
     re.IGNORECASE,
 )
+_SUB_HANDLE_RE = re.compile(r"\s*@\S+.*$")
+_SUB_GROUP_SUFFIX_RE = re.compile(r"[\u4e00-\u9fff]{1,8}字幕组\s*$")
+_SUB_BRACKET_RE = re.compile(
+    r"\s*[\(（][^\)）]*(?:字幕组?|制|音乐|压制|翻译)[\)）]\s*$"
+)
+_CN_PARENS_TAIL_RE = re.compile(r"\s*[\(（][^\)）]*[\u4e00-\u9fff][^\)）]*[\)）]\s*$")
+_FEAT_TAIL_RE = re.compile(
+    r"\s*(?:ft\.?|feat\.?|featuring)\s+.*$", re.IGNORECASE
+)
+_EN_WORD_RE = re.compile(r"[A-Za-z]")
+_SPACE_DASH_SPLIT_RE = re.compile(r"\s+[-–—－]\s+")
+_ONE_SIDE_SPACE_DASH_RE = re.compile(r"(?:\s+[-–—－]|[-–—－]\s+)")
+_ANY_DASH_RE = re.compile(r"[-–—－]")
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 _YEAR_DESC_RE = re.compile(r"(?:19|20)\d{2}\s*年")
 _PROSE_PUNCT_RE = re.compile(r"[“”\"!！?？。，,~～%：:;；]")
@@ -227,7 +299,7 @@ _PROSE_KEYWORDS: tuple[str, ...] = (
 )
 _NORM_STRIP_RE = re.compile(r"[\s\-–—－_·•'\"‘’“”`~!！?？,，.。:：;；/\\|()（）\[\]【】《》<>]+")
 _CONNECTOR_TRIM_RE = re.compile(
-    r"^[\s&＆、×xX/+＋,，:：\-–—－_]+|[\s&＆、×xX/+＋,，:：\-–—－_]+$"
+    r"^[\s&＆、×/+＋,，:：\-–—－_]+|[\s&＆、×/+＋,，:：\-–—－_]+$"
 )
 _FEAT_NOISE_RE = re.compile(
     r"(?:feat\.?|ft\.?|with|原创曲?|中文|v家|vocaloid|vsinger|synthv)", re.IGNORECASE
@@ -412,14 +484,107 @@ def _looks_like_artist(text: str) -> bool:
 
 
 def _restore_apostrophes(text: str) -> str:
-    """还原下载文件名清洗时将 `'` 转成 `-` 的常见英文缩写（如 Don-t -> Don't）。"""
+    """还原下载文件名清洗时将 `'` 转成 `-` / `_-` 的常见英文缩写（如 Don_-t -> Don't）。"""
 
     def _repl(match: re.Match[str]) -> str:
         full = match.group(0)
         head, tail = full.rsplit("-", 1)
-        return f"{head}'{tail}"
+        return f"{head.rstrip('_')}'{tail}"
 
     return _APOSTROPHE_HYPHEN_RE.sub(_repl, text)
+
+
+def _strip_subtitle_credits(text: str) -> str:
+    """移除末尾 @字幕组、无括号粘连 XX字幕组 以及含 制/字幕/音乐 的署名括号。"""
+    out = _SUB_HANDLE_RE.sub("", text).strip()
+    out = _SUB_BRACKET_RE.sub("", out).strip()
+    # 循环清理可能叠加的制作人括号（如 `(迪幻字幕组)` 后还有别的尾巴）
+    while True:
+        nxt = _SUB_GROUP_SUFFIX_RE.sub("", out).strip()
+        nxt = _SUB_BRACKET_RE.sub("", nxt).strip()
+        if nxt == out:
+            break
+        out = nxt
+    return out
+
+
+def _strip_cn_credit_parens_from_english(text: str) -> str:
+    """护栏 1：仅当主体纯英文无中文时，才剥离末尾含中文的制作人括号。"""
+    out = text
+    while True:
+        match = _CN_PARENS_TAIL_RE.search(out)
+        if not match:
+            break
+        stem = out[: match.start()].strip()
+        if stem and not _CJK_RE.search(stem) and _EN_WORD_RE.search(stem):
+            out = stem
+        else:
+            break
+    return out
+
+
+def _strip_feat_suffix(text: str) -> str:
+    """剥离歌名里的 ft./feat./featuring 及合作者尾巴，避免拉低歌名相似度。"""
+    stripped = _FEAT_TAIL_RE.sub("", text).strip()
+    return stripped if stripped else text
+
+
+def _split_artist_title_pair(text: str) -> tuple[str, str] | None:
+    """分级拆分 `歌手 - 歌名`：优先两侧空白、其次单侧空白、最后紧贴连字符。"""
+    for pat in (_SPACE_DASH_SPLIT_RE, _ONE_SIDE_SPACE_DASH_RE):
+        parts = [p.strip() for p in pat.split(text) if p.strip()]
+        if len(parts) == 2:
+            left, right = _clean_song_token(parts[0]), _clean_song_token(parts[1])
+            if left and right:
+                return left, right
+    # 若存在多个带空格的 `-`，不要误切到紧贴的连字符（如 Anne-Marie、K-391）
+    if len(_SPACE_DASH_SPLIT_RE.split(text)) > 2:
+        return None
+    # 保护英文缩写 `Don-t` / `Don_-t` 不被当成歌手-歌名分隔符
+    masked = _APOSTROPHE_HYPHEN_RE.sub(lambda m: m.group(0).replace("-", "\x00"), text)
+    parts = [p.strip().replace("\x00", "-") for p in _ANY_DASH_RE.split(masked) if p.strip()]
+    if len(parts) == 2:
+        left, right = _clean_song_token(parts[0]), _clean_song_token(parts[1])
+        if left and right:
+            return left, right
+    return None
+
+
+def _resolve_pop_artist_aliases(artist_hint: str) -> str:
+    """按独立词元把 B 站欧美歌手中文外号映射为标准英文名（不破坏普通中文名）。"""
+    cleaned = re.sub(r"[\(（][^\)）]*[\)）]", " ", artist_hint)
+    cleaned = cleaned.replace("阿 呆", "阿呆")
+    split_pat = r"[\s,，、&＆/]|(?:\bvs\.?\b)|(?:\bft\.?\b)|(?:\bfeat\.?\b)"
+    tokens = [
+        t.strip()
+        for t in re.split(split_pat, cleaned, flags=re.IGNORECASE)
+        if t.strip()
+    ]
+    mapped: list[str] = []
+    changed = False
+    for tok in tokens:
+        std = POP_ARTIST_ALIASES.get(tok.lower())
+        if std:
+            changed = True
+            if std not in mapped:
+                mapped.append(std)
+        else:
+            # 处理连写如 `梦龙Lil` 或 `A妹-结石姐-麻辣鸡`
+            sub_parts = [p.strip() for p in re.split(r"[-–—－]", tok) if p.strip()]
+            if len(sub_parts) > 1:
+                for sp in sub_parts:
+                    sub_std = POP_ARTIST_ALIASES.get(sp.lower())
+                    if sub_std:
+                        changed = True
+                        if sub_std not in mapped:
+                            mapped.append(sub_std)
+                    elif sp not in mapped:
+                        mapped.append(sp)
+            elif tok not in mapped:
+                mapped.append(tok)
+    if changed and mapped:
+        return " & ".join(mapped)
+    return artist_hint
 
 
 def _build_song_queries(song_hint: str) -> list[str]:
@@ -457,17 +622,23 @@ def _split_inner_book_pair(song: str) -> tuple[str, str] | None:
 
 
 def _base_title_similarity(cand_title: str, target_title: str) -> float:
-    """比较歌名相似度，兼容 `(Acoustic)` / `(Radio Edit)` 等常见后缀。"""
+    """比较歌名相似度，兼容 `(Acoustic)` / `(Radio Edit)` 与 `ft./feat.` 后缀。"""
     cand_norm = _restore_apostrophes(cand_title)
     target_norm = _restore_apostrophes(target_title)
     s_full = _similarity(cand_norm, target_norm)
     cand_base = _TRAILING_PARENS_RE.sub("", cand_norm).strip()
     target_base = _TRAILING_PARENS_RE.sub("", target_norm).strip()
+    target_no_feat = _TRAILING_PARENS_RE.sub("", _strip_feat_suffix(target_norm)).strip()
     s_base = _similarity(cand_base, target_base) if (cand_base and target_base) else 0.0
+    s_feat = (
+        _similarity(cand_base, target_no_feat)
+        if (cand_base and target_no_feat and target_no_feat != target_base)
+        else 0.0
+    )
     # 若目标是“英文 中文翻译”，允许纯英文主体高分匹配
     en_match = _ENGLISH_WITH_CN_SUFFIX_RE.match(target_base)
     s_en = _similarity(cand_base, en_match.group(1)) if (en_match and cand_base) else 0.0
-    return max(s_full, s_base, s_en)
+    return max(s_full, s_base, s_feat, s_en)
 
 
 @dataclass(slots=True)
@@ -580,13 +751,18 @@ def parse_local_hint(
             wants_special_version=wants_special,
         )
 
-    # 4. 流行歌：尝试按 `-` 拆分为 (left, right)，交由联网查验确定哪边是歌名/歌手
+    # 4. 流行歌：分级拆分 `歌手 - 歌名`（先清字幕组署名、再对纯英文主体清中文制作人括号）
     cleaned_no_brackets = re.sub(r"[【\[][^】\]]*[】\]]", " ", cleaned)
     cleaned_no_brackets = re.sub(r"\s+", " ", cleaned_no_brackets).strip()
     cleaned_no_brackets = _strip_truncated_bracket(cleaned_no_brackets)
-    parts = [p.strip() for p in _DASH_SPLIT_RE.split(cleaned_no_brackets) if p.strip()]
-    if len(parts) == 2:
-        left, right = _clean_song_token(parts[0]), _clean_song_token(parts[1])
+    cleaned_no_brackets = _strip_subtitle_credits(cleaned_no_brackets)
+    pair = _split_artist_title_pair(cleaned_no_brackets)
+    if pair is not None:
+        left, right = pair
+        left = _strip_cn_credit_parens_from_english(_strip_subtitle_credits(left))
+        right = _strip_cn_credit_parens_from_english(_strip_subtitle_credits(right))
+        left = _clean_song_token(left)
+        right = _clean_song_token(right)
         if left and right:
             return ParsedHint(
                 raw_title=raw,
@@ -841,13 +1017,34 @@ def _extract_virtual_singers_from_artists(artists: tuple[str, ...]) -> list[str]
 
 
 def _artist_match_score(cand: SongCandidate, hint_artist: str) -> float:
-    parts = [p.strip() for p in re.split(r"\s*[&＆/,，]\s*", hint_artist) if p.strip()]
-    targets = [hint_artist, *parts]
-    best = _similarity(cand.artist_display, hint_artist)
+    resolved = _resolve_pop_artist_aliases(hint_artist)
+    parts = [
+        p.strip()
+        for p in re.split(r"\s*[&＆/,，]\s*|\s+vs\.?\s+", resolved, flags=re.IGNORECASE)
+        if p.strip()
+    ]
+    targets = [resolved, hint_artist, *parts]
+    best = _similarity(cand.artist_display, resolved)
     for t in targets:
         for a in cand.artists:
             best = max(best, _similarity(a, t))
     return best
+
+
+def _is_ambiguous_artist_side(text: str) -> bool:
+    """判断一侧是否为含中文外号、多人合写或无空格拼写的歌手线索（用于护栏 2）。"""
+    if _CJK_RE.search(text):
+        return True
+    if any(sep in text for sep in ("&", ",", "，", "、", "_")):
+        return True
+    if re.search(r"\bvs\.?\b", text, re.IGNORECASE):
+        return True
+    return False
+
+
+def _is_clean_english_song(text: str) -> bool:
+    t = _strip_feat_suffix(_TRAILING_PARENS_RE.sub("", _restore_apostrophes(text)).strip()).strip()
+    return bool(t) and len(t) >= 4 and not _CJK_RE.search(t) and bool(_EN_WORD_RE.search(t))
 
 
 def _score_pair_candidate(
@@ -923,16 +1120,43 @@ def _lookup_pair(
 ) -> SongCandidate | None:
     clean_l = _restore_apostrophes(left)
     clean_r = _restore_apostrophes(right)
-    queries = [f"{clean_l} {clean_r}"]
-    base_l = _TRAILING_PARENS_RE.sub("", clean_l).strip()
-    base_r = _TRAILING_PARENS_RE.sub("", clean_r).strip()
-    alt_q = f"{base_l} {base_r}".strip()
-    if alt_q and alt_q.lower() != queries[0].lower():
-        queries.append(alt_q)
+    alias_l = _resolve_pop_artist_aliases(clean_l)
+    alias_r = _resolve_pop_artist_aliases(clean_r)
+
+    queries: list[str] = []
+
+    def _add_q(q: str) -> None:
+        norm_q = re.sub(r"\s+", " ", q).strip()
+        if norm_q and norm_q.lower() not in {x.lower() for x in queries}:
+            queries.append(norm_q)
+
+    _add_q(f"{alias_l} {_strip_feat_suffix(alias_r)}")
+    _add_q(f"{_strip_feat_suffix(alias_l)} {alias_r}")
+    base_l = _TRAILING_PARENS_RE.sub("", _strip_feat_suffix(alias_l)).strip()
+    base_r = _TRAILING_PARENS_RE.sub("", _strip_feat_suffix(alias_r)).strip()
+    _add_q(f"{base_l} {base_r}")
+    # 若存在外号映射后仍查不到，补充原始组合
+    if alias_l != clean_l or alias_r != clean_r:
+        _add_q(f"{clean_l} {clean_r}")
+
     for fn in (lookup.search_qq, lookup.search_netease, lookup.search_itunes):
         for q in queries:
             best, _ = _pick_best_pair(fn(q, limit=5), clean_l, clean_r, wants_special)
             if best is not None:
+                return best
+
+    # 护栏 2：仅当一侧含未收录外号/多人合写、另一侧为干净纯英文歌名时，高阈值 (>=0.90) 兜底
+    fallback_song = ""
+    if _is_ambiguous_artist_side(clean_l) and _is_clean_english_song(clean_r):
+        fallback_song = _strip_feat_suffix(_TRAILING_PARENS_RE.sub("", clean_r).strip()).strip()
+    elif _is_ambiguous_artist_side(clean_r) and _is_clean_english_song(clean_l):
+        fallback_song = _strip_feat_suffix(_TRAILING_PARENS_RE.sub("", clean_l).strip()).strip()
+    if fallback_song:
+        for fn in (lookup.search_qq, lookup.search_netease, lookup.search_itunes):
+            best, score = _pick_best_song_only(
+                fn(fallback_song, limit=5), fallback_song, wants_special
+            )
+            if best is not None and score >= 0.90:
                 return best
     return None
 

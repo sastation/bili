@@ -153,6 +153,104 @@ def test_parse_local_hint_vsinger_and_pop() -> None:
     assert parse_local_hint("《21 Guns》").song_hint == "21 Guns"
     assert parse_local_hint("《10,000 Hours》").song_hint == "10,000 Hours"
 
+    # 欧美常见格式：保护末尾 x、清字幕组与纯英文后的中文制作人括号、护栏保护华语括号
+    assert parse_local_hint("Ava Max - Sweet But Psycho娃子字幕组").pair == (
+        "Ava Max",
+        "Sweet But Psycho",
+    )
+    assert parse_local_hint(
+        "David Guetta,Jamie Scott,Martin Garrix - So Far Away"
+    ).pair == ("David Guetta,Jamie Scott,Martin Garrix", "So Far Away")
+    assert parse_local_hint("Anne-Marie&David Guetta - Don-t Leave Me Alone").pair == (
+        "Anne-Marie&David Guetta",
+        "Don-t Leave Me Alone",
+    )
+    assert parse_local_hint("Alessia Cara - Scars To Your Beautiful（杰特尔·DK）").pair == (
+        "Alessia Cara",
+        "Scars To Your Beautiful",
+    )
+    assert parse_local_hint("Alan Walker - Faded (柚子制)").pair == ("Alan Walker", "Faded")
+    assert parse_local_hint("A神（鸽子王） - Wake Me Up (Fang1169制)").pair == (
+        "A神（鸽子王）",
+        "Wake Me Up",
+    )
+    assert parse_local_hint("Sia- Elastic Heart").pair == ("Sia", "Elastic Heart")
+    assert parse_local_hint("大烟鬼 大牙-Don_-t Let Me Down @柚子木字幕组").pair == (
+        "大烟鬼 大牙",
+        "Don_-t Let Me Down",
+    )
+    assert parse_local_hint("NF— Let You Down (青柠字幕组)").pair == ("NF", "Let You Down")
+
+
+def test_western_pop_aliases_and_feat_lookup() -> None:
+    qq_map = {
+        "Ariana Grande Break Free": [
+            {"songname": "Break Free", "singer": [{"name": "Ariana Grande"}]}
+        ],
+        "The Chainsmokers & Daya Don't Let Me Down": [
+            {
+                "songname": "Don't Let Me Down",
+                "singer": [{"name": "The Chainsmokers"}, {"name": "Daya"}],
+            }
+        ],
+        "Alan Walker Darkside": [
+            {
+                "songname": "Darkside",
+                "singer": [{"name": "Alan Walker"}, {"name": "Au/Ra"}],
+            }
+        ],
+        "Sweet But Psycho": [
+            {"songname": "Sweet but Psycho", "singer": [{"name": "Ava Max"}]}
+        ],
+    }
+    lookup = _mock_lookup(qq_map=qq_map)
+    try:
+        e1 = resolve_file_tag(
+            rel_path="audio/A妹 - Break Free  (迪幻字幕组).mp3",
+            primary_name="A妹 - Break Free  (迪幻字幕组)",
+            lookup=lookup,
+        )
+        assert (e1.status, e1.new_title, e1.new_artist) == (
+            "matched",
+            "Break Free",
+            "Ariana Grande",
+        )
+
+        e2 = resolve_file_tag(
+            rel_path="audio/大烟鬼 大牙-Don_-t Let Me Down @柚子木字幕组.mp3",
+            primary_name="大烟鬼 大牙-Don_-t Let Me Down @柚子木字幕组",
+            lookup=lookup,
+        )
+        assert (e2.status, e2.new_title, e2.new_artist) == (
+            "matched",
+            "Don't Let Me Down",
+            "The Chainsmokers / Daya",
+        )
+
+        e3 = resolve_file_tag(
+            rel_path="audio/Alan Walker - Darkside  ft. Au_Ra and Tomine Harket @柚子木字幕组.mp3",
+            primary_name="Alan Walker - Darkside  ft. Au_Ra and Tomine Harket @柚子木字幕组",
+            lookup=lookup,
+        )
+        assert (e3.status, e3.new_title, e3.new_artist) == (
+            "matched",
+            "Darkside",
+            "Alan Walker / Au/Ra",
+        )
+
+        e4 = resolve_file_tag(
+            rel_path="audio/Ava Max - Sweet But Psycho娃子字幕组.mp3",
+            primary_name="Ava Max - Sweet But Psycho娃子字幕组",
+            lookup=lookup,
+        )
+        assert (e4.status, e4.new_title, e4.new_artist) == (
+            "matched",
+            "Sweet but Psycho",
+            "Ava Max",
+        )
+    finally:
+        lookup.close()
+
 
 def test_real_classic_pop_variants_and_provider_circuit_breaker() -> None:
     qq_map = {
