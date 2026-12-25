@@ -295,6 +295,7 @@ class BiliApp(App[None]):
         super().__init__()
         self.ctx = context
         self._last_tag_plan: TagPlan | None = None
+        self._last_tag_force: bool = False
         self._last_claim_plan: ClaimPlan | None = None
         self._last_relink_plan: RelinkPlan | None = None
         self._busy_task: str | None = None
@@ -493,6 +494,7 @@ class BiliApp(App[None]):
             ),
             Horizontal(
                 Checkbox("标签仅本地不联网 (--offline)", value=False, id="audio-tag-offline"),
+                Checkbox("强制重扫已处理 (--force)", value=False, id="audio-tag-force"),
                 classes="chk-row",
             ),
             Horizontal(
@@ -810,8 +812,9 @@ class BiliApp(App[None]):
         elif bid == "btn-audio-tag-preview":
             dir_raw = self.query_one("#audio-dir", Input).value.strip()
             offline = self.query_one("#audio-tag-offline", Checkbox).value
+            force = self.query_one("#audio-tag-force", Checkbox).value
             if self._begin_task("预览音频标签", expand_log=True):
-                self._worker_audio_tag_preview(dir_raw, offline)
+                self._worker_audio_tag_preview(dir_raw, offline, force)
         elif bid == "btn-audio-tag-apply":
             if not self._last_tag_plan:
                 self.log_msg("warning", "请先点击“预览音频标签”并核对识别结果。")
@@ -1140,16 +1143,20 @@ class BiliApp(App[None]):
             self.call_from_thread(self._end_task, task_name)
 
     @work(thread=True)
-    def _worker_audio_tag_preview(self, dir_raw: str, offline: bool) -> None:
+    def _worker_audio_tag_preview(
+        self, dir_raw: str, offline: bool, force: bool = False
+    ) -> None:
         task_name = "预览音频标签"
         try:
             target_dir = self._resolve_audio_dir(dir_raw)
             plan = self.ctx.tagger.plan_tags(
                 target_dir=target_dir,
                 offline=offline,
+                force=force,
                 on_progress=self._emit_from_worker,
             )
             self._last_tag_plan = plan
+            self._last_tag_force = force
 
             def _update() -> None:
                 tbl = self.query_one("#audio-tag-table", DataTable)
@@ -1191,8 +1198,12 @@ class BiliApp(App[None]):
             if not plan:
                 self.call_from_thread(self.log_msg, "warning", "请先点击“预览音频标签”。")
                 return
-            res = self.ctx.tagger.apply_tags(plan, on_progress=self._emit_from_worker)
+            force = self._last_tag_force
+            res = self.ctx.tagger.apply_tags(
+                plan, force=force, on_progress=self._emit_from_worker
+            )
             self._last_tag_plan = None
+            self._last_tag_force = False
             self.call_from_thread(
                 self.log_msg,
                 "warning" if res.errors else "success",

@@ -251,11 +251,14 @@ def write_audio_tags(
     bvid: str = "",
     cover_bytes: bytes | None = None,
     clean: bool = False,
+    mark_tagged: bool = False,
 ) -> None:
     """使用 mutagen 为 MP3（ID3v2.3 / UTF-16）或 M4A（MP4 atoms）写入标签。
 
     当 clean=True 时，仅保留 TIT2（歌曲名）、TPE1（歌手名）和隐藏 TXXX:BVID，
     清除原有专辑/封面等冗余字段（若未传 bvid，则自动保留文件原有的 BVID）。
+    当 mark_tagged=True 时，额外写入隐藏已处理标记（TXXX:BILI_TAGGED / ----:com.bili:tagged），
+    供后续标签预览增量跳过已处理歌曲。
     """
     ext = audio_path.suffix.lower()
     if ext == ".mp3":
@@ -275,6 +278,8 @@ def write_audio_tags(
             tags.setall("TALB", [TALB(encoding=1, text=album)])
         if effective_bvid:
             tags.setall("TXXX:BVID", [TXXX(encoding=1, desc="BVID", text=effective_bvid)])
+        if mark_tagged:
+            tags.setall("TXXX:BILI_TAGGED", [TXXX(encoding=1, desc="BILI_TAGGED", text="1")])
         if not clean and cover_bytes:
             mime, _ = _detect_image_mime(cover_bytes)
             tags.setall(
@@ -298,18 +303,21 @@ def write_audio_tags(
             mp4.tags["\xa9alb"] = [album]
         if effective_bvid:
             mp4.tags["----:com.bili:bvid"] = [effective_bvid.encode("utf-8")]
+        if mark_tagged:
+            mp4.tags["----:com.bili:tagged"] = [b"1"]
         if not clean and cover_bytes:
             _, img_fmt = _detect_image_mime(cover_bytes)
             mp4.tags["covr"] = [MP4Cover(cover_bytes, imageformat=img_fmt)]
         mp4.save()
 
 
-def read_audio_tags(audio_path: Path) -> tuple[str, str, str]:
-    """读取 MP3 / M4A 当前的 (title, artist, bvid)；缺失或异常时返回空串。"""
+def read_audio_tag_state(audio_path: Path) -> tuple[str, str, str, bool]:
+    """一次读取 MP3 / M4A 当前的 (title, artist, bvid, is_tagged)；缺失或异常返回空值。"""
     ext = audio_path.suffix.lower()
     title = ""
     artist = ""
     bvid = ""
+    is_tagged = False
     try:
         if ext == ".mp3":
             tags = ID3(audio_path)
@@ -320,11 +328,13 @@ def read_audio_tags(audio_path: Path) -> tuple[str, str, str]:
             if tpe1 and tpe1[0].text:
                 artist = str(tpe1[0].text[0]).strip()
             for frame in tags.getall("TXXX"):
-                if frame.desc == "BVID" and frame.text:
-                    value = str(frame.text[0]).strip()
-                    if value:
-                        bvid = value
-                        break
+                if not frame.text:
+                    continue
+                value = str(frame.text[0]).strip()
+                if frame.desc == "BVID" and value and not bvid:
+                    bvid = value
+                elif frame.desc == "BILI_TAGGED" and value and value != "0":
+                    is_tagged = True
         elif ext == ".m4a":
             mp4 = MP4(audio_path)
             if mp4.tags is not None:
@@ -337,8 +347,18 @@ def read_audio_tags(audio_path: Path) -> tuple[str, str, str]:
                 raw_vals = mp4.tags.get("----:com.bili:bvid")
                 if raw_vals:
                     bvid = bytes(raw_vals[0]).decode("utf-8", errors="ignore").strip()
+                raw_tagged = mp4.tags.get("----:com.bili:tagged")
+                if raw_tagged:
+                    flag = bytes(raw_tagged[0]).decode("utf-8", errors="ignore").strip()
+                    is_tagged = bool(flag and flag != "0")
     except Exception:
-        return "", "", ""
+        return "", "", "", False
+    return title, artist, bvid, is_tagged
+
+
+def read_audio_tags(audio_path: Path) -> tuple[str, str, str]:
+    """读取 MP3 / M4A 当前的 (title, artist, bvid)；缺失或异常时返回空串。"""
+    title, artist, bvid, _ = read_audio_tag_state(audio_path)
     return title, artist, bvid
 
 

@@ -445,6 +445,45 @@ def test_tui_audio_extract_requires_subdir_and_passes_resolved_dir(
     ctx.api.close()
 
 
+def test_tui_audio_tag_force_checkbox_passes_flag(
+    app_config: AppConfig, db: MediaDatabase
+) -> None:
+    from bili.models import TagPlan
+    from bili.tagger import TagService
+
+    calls: list[dict[str, object]] = []
+
+    class _SpyTagService(TagService):
+        def plan_tags(self, **kwargs):  # type: ignore[override]
+            calls.append(kwargs)
+            return TagPlan(scanned=0, entries=[])
+
+    ctx = _make_ctx(app_config, db)
+    ctx.tagger = _SpyTagService(app_config, db)
+    tui = BiliApp(ctx)
+
+    async def _run() -> None:
+        async with tui.run_test(size=(120, 40)) as pilot:
+            await pilot.press("D")
+            force_chk = tui.query_one("#audio-tag-force", Checkbox)
+            assert force_chk.value is False
+            await pilot.click("#btn-audio-tag-preview")
+            await tui.workers.wait_for_complete()
+            await pilot.pause(0.1)
+            assert calls[-1]["force"] is False
+
+            await pilot.press("l")
+            force_chk.value = True
+            await pilot.click("#btn-audio-tag-preview")
+            await tui.workers.wait_for_complete()
+            await pilot.pause(0.1)
+            assert calls[-1]["force"] is True
+            await pilot.press("q")
+
+    asyncio.run(_run())
+    ctx.api.close()
+
+
 def test_cli_routes_no_args_and_tui_subcommand() -> None:
     with patch("bili.tui.launch_tui") as mock_launch:
         res1 = runner.invoke(app, [])

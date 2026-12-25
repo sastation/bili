@@ -16,7 +16,13 @@ from bili.audio import read_audio_tags, write_audio_tags
 from bili.cli import app
 from bili.config import AppConfig
 from bili.db import MediaDatabase
-from bili.tagger import MusicLookupClient, TagService, parse_local_hint, resolve_file_tag
+from bili.tagger import (
+    MusicLookupClient,
+    SongCandidate,
+    TagService,
+    parse_local_hint,
+    resolve_file_tag,
+)
 
 TINY_PNG = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
@@ -348,7 +354,7 @@ def test_resolve_vsinger_rules_and_online_fallback() -> None:
         }
     )
     try:
-        # 1. 本地识别单歌姬 + 轻查网易云校验
+        # 1. 本地已提取干净歌名与虚拟歌姬：直接本地出结果，零联网请求
         e1 = resolve_file_tag(
             rel_path="audio/【洛天依原创】权御天下【ilem】.mp3",
             primary_name="【洛天依原创】权御天下【ilem】",
@@ -357,7 +363,31 @@ def test_resolve_vsinger_rules_and_online_fallback() -> None:
         assert e1.status == "matched"
         assert e1.new_title == "权御天下"
         assert e1.new_artist == "洛天依"
-        assert e1.source == "Vsinger+网易云"
+        assert e1.source == "Vsinger规则"
+        assert lookup._cache == {}
+
+        # 1b. 多歌姬且歌名干净：同样零联网直出
+        e1b = resolve_file_tag(
+            rel_path="audio/01. 洛天依&言和 - 普通DISCO (4K修复).mp3",
+            primary_name="01. 洛天依&言和 - 普通DISCO (4K修复)",
+            lookup=lookup,
+        )
+        assert e1b.status == "matched"
+        assert e1b.new_title == "普通DISCO"
+        assert e1b.new_artist == "洛天依 / 言和"
+        assert e1b.source == "Vsinger规则"
+        assert lookup._cache == {}
+
+        # 1c. 歌名疑似残留长文案杂讯：触发联网核对捞回干净歌名
+        e1c = resolve_file_tag(
+            rel_path="audio/【洛天依】权御天下 十周年官方纪念完整版现场.mp3",
+            primary_name="【洛天依】权御天下 十周年官方纪念完整版现场",
+            lookup=lookup,
+        )
+        assert e1c.status == "matched"
+        assert e1c.new_title == "权御天下"
+        assert e1c.new_artist == "洛天依"
+        assert e1c.source == "Vsinger+网易云"
 
         # 2. 本地无歌姬名（纯歌名），经网易云兜底认出多歌姬并剔除 P 主名
         e2 = resolve_file_tag(
@@ -528,6 +558,106 @@ def test_tag_service_e2e_cleans_to_id3v23_and_preserves_bvid(
         assert res_mixed.failed == 1
         assert len(res_mixed.errors) == 1
         assert "不存在.mp3" in res_mixed.errors[0]
+    finally:
+        lookup.close()
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="需要 ffmpeg")
+def test_tag_service_incremental_skip_stamp_and_force(
+    app_config: AppConfig, db: MediaDatabase
+) -> None:
+    from bili.audio import read_audio_tag_state, write_audio_tags
+
+    audio_dir = app_config.audio_path / "经典歌曲"
+    # 1. 新下载歌曲：虽有初始占位标签，但无 BILI_TAGGED 标记
+    mp3_first = _make_sample_mp3(audio_dir / "周杰伦 - 晴天.mp3")
+    write_audio_tags(
+        mp3_first,
+        title="周杰伦 - 晴天",
+        artist="某UP主",
+        bvid="BV1incFirst01",
+        clean=True,
+        mark_tagged=False,
+    )
+
+    queried: list[str] = []
+
+    class _SpyLookup(MusicLookupClient):
+        def search_qq(self, query: str, *, limit: int = 5) -> list[SongCandidate]:
+            queried.append(query)
+            if "晴天" in query:
+                return [SongCandidate(title="晴天", artists=("周杰伦",), source="QQ音乐")]
+            if "后来" in query:
+                return [SongCandidate(title="后来", artists=("刘若英",), source="QQ音乐")]
+            return []
+
+        def search_netease(self, query: str, *, limit: int = 5) -> list[SongCandidate]:
+            queried.append(query)
+            return []
+
+        def search_itunes(self, query: str, *, limit: int = 5) -> list[SongCandidate]:
+            queried.append(query)
+            return []
+
+    lookup = _SpyLookup(min_interval_sec=0)
+    try:
+        svc = TagService(app_config, db, lookup_client=lookup)
+        plan1 = svc.plan_tags(target_dir=audio_dir)
+        assert len(plan1.entries) == 1
+        assert plan1.entries[0].status == "matched"
+        assert any("晴天" in q for q in queried)
+
+        res1 = svc.apply_tags(plan1)
+        assert res1.updated == 1
+        assert read_audio_tag_state(mp3_first) == ("晴天", "周杰伦", "BV1incFirst01", True)
+        id3_first = ID3(mp3_first)
+        assert id3_first.version == (2, 3, 0)
+        assert str(id3_first["TXXX:BILI_TAGGED"]) == "1"
+        assert id3_first.getall("TALB") == []
+        assert id3_first.getall("APIC") == []
+
+        # 2. 补入第二首新歌 + 一首升级前已写好但无标记的老歌
+        mp3_new = _make_sample_mp3(audio_dir / "刘若英 - 后来.mp3")
+        write_audio_tags(mp3_new, title="刘若英 - 后来", artist="搬运UP", clean=True)
+        mp3_legacy = _make_sample_mp3(audio_dir / "晴天.mp3")
+        write_audio_tags(
+            mp3_legacy,
+            title="晴天",
+            artist="周杰伦",
+            bvid="BV1oldStamp1",
+            clean=True,
+            mark_tagged=False,
+        )
+
+        queried.clear()
+        plan2 = svc.plan_tags(target_dir=audio_dir)
+        by_name = {Path(e.rel_path).name: e for e in plan2.entries}
+        # 已处理的第一首直接跳过，零联网
+        assert by_name["周杰伦 - 晴天.mp3"].status == "unchanged"
+        assert by_name["周杰伦 - 晴天.mp3"].source == "已标记"
+        assert by_name["刘若英 - 后来.mp3"].status == "matched"
+        assert by_name["晴天.mp3"].status == "unchanged"
+        assert by_name["晴天.mp3"].source != "已标记"
+        assert any("后来" in q for q in queried)
+        assert all("周杰伦" not in q for q in queried)
+
+        # 确认写入时给新歌写标签，并给原已一致老歌顺手补打标记
+        svc.apply_tags(plan2)
+        assert read_audio_tag_state(mp3_new)[3] is True
+        assert read_audio_tag_state(mp3_legacy) == ("晴天", "周杰伦", "BV1oldStamp1", True)
+
+        # 3. 第三次扫描：三首全部带标记，严格零联网
+        queried.clear()
+        plan3 = svc.plan_tags(target_dir=audio_dir)
+        assert len(plan3.entries) == 3
+        assert all(e.source == "已标记" for e in plan3.entries)
+        assert queried == []
+
+        # 4. 开启 force=True：忽略标记全量重扫
+        plan4 = svc.plan_tags(target_dir=audio_dir, force=True)
+        assert len(plan4.entries) == 3
+        assert all(e.source != "已标记" for e in plan4.entries)
+        assert len(queried) > 0
     finally:
         lookup.close()
 

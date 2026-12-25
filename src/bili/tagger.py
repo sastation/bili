@@ -11,7 +11,7 @@ from typing import Literal
 
 import httpx
 
-from bili.audio import read_audio_tags, write_audio_tags
+from bili.audio import read_audio_tag_state, write_audio_tags
 from bili.config import AppConfig
 from bili.db import MediaDatabase
 from bili.models import (
@@ -1175,6 +1175,34 @@ def _lookup_song_only(
     return None
 
 
+_VSINGER_PROSE_NOISE_WORDS: tuple[str, ...] = (
+    "周年",
+    "纪念",
+    "投稿",
+    "翻唱",
+    "现场",
+    "完整版",
+    "高清",
+    "合集",
+    "精选",
+    "试听",
+    "首唱",
+    "官方",
+    "超清",
+    "无损",
+)
+
+
+def _vsinger_song_needs_online_check(song_hint: str) -> bool:
+    """判断虚拟歌姬本地提取的歌名是否疑似残留长文案杂讯，需联网兜底。"""
+    if len(song_hint) > 18:
+        return True
+    has_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in song_hint)
+    if has_cjk and len(song_hint.split()) >= 3:
+        return True
+    return any(w in song_hint for w in _VSINGER_PROSE_NOISE_WORDS)
+
+
 def resolve_file_tag(
     *,
     rel_path: str,
@@ -1211,18 +1239,45 @@ def resolve_file_tag(
         new_artist = " / ".join(hint.virtual_singers)
         source = "Vsinger规则"
         reason = "虚拟歌姬规则识别"
-        if not offline and lookup is not None:
+        if (
+            not offline
+            and lookup is not None
+            and _vsinger_song_needs_online_check(hint.song_hint)
+        ):
             query = f"{hint.song_hint} {hint.virtual_singers[0]}"
-            for fn in (lookup.search_netease, lookup.search_qq):
+            primary_vs = hint.virtual_singers[0]
+            norm_hint = _norm(hint.song_hint)
+            for fn in (lookup.search_qq, lookup.search_netease):
                 cands = fn(query, limit=5)
                 best, score = _pick_best_song_only(
                     cands, hint.song_hint, hint.wants_special_version
                 )
                 if best is not None and score >= 0.85:
-                    verified_title = _clean_remote_title_for_vsinger(best.title, hint.song_hint)
-                    new_title = verified_title
+                    new_title = _clean_remote_title_for_vsinger(best.title, hint.song_hint)
                     source = f"Vsinger+{best.source}"
                     reason = f"虚拟歌姬规则识别并经{best.source}核对歌名"
+                    break
+                matched_short: tuple[float, SongCandidate, str] | None = None
+                for cand in cands:
+                    cand_vs = _extract_virtual_singers_from_artists(cand.artists)
+                    if primary_vs not in cand_vs:
+                        continue
+                    stripped = re.sub(r"\s*[（(][^）)]*[）)]\s*$", "", cand.title).strip()
+                    norm_cand = _norm(stripped)
+                    if (
+                        len(norm_cand) >= 2
+                        and norm_cand in norm_hint
+                        and len(norm_cand) < len(norm_hint)
+                    ):
+                        penalty = _candidate_penalty(cand.title, hint.wants_special_version)
+                        rank = len(norm_cand) / len(norm_hint) - penalty
+                        if matched_short is None or rank > matched_short[0]:
+                            matched_short = (rank, cand, stripped)
+                if matched_short is not None and matched_short[0] > 0:
+                    _, best_cand, clean_name = matched_short
+                    new_title = clean_name
+                    source = f"Vsinger+{best_cand.source}"
+                    reason = f"虚拟歌姬规则识别并经{best_cand.source}核对歌名"
                     break
 
     # 分支 B：流行歌 `A - B`（联网查验方向，纠正写反）
@@ -1397,9 +1452,27 @@ class TagService:
                 lookup = MusicLookupClient()
                 owns_lookup = True
 
+        skipped_tagged = 0
         try:
             for idx, fp in enumerate(files, start=1):
                 rel = self._display_path(fp)
+                cur_title, cur_artist, cur_bvid, is_tagged = read_audio_tag_state(fp)
+                if not force and is_tagged and cur_title and cur_artist:
+                    skipped_tagged += 1
+                    plan.entries.append(
+                        TagEntry(
+                            rel_path=rel,
+                            current_title=cur_title,
+                            current_artist=cur_artist,
+                            new_title=cur_title,
+                            new_artist=cur_artist,
+                            bvid=cur_bvid,
+                            status="unchanged",
+                            source="已标记",
+                            reason="已处理过标签，直接跳过",
+                        )
+                    )
+                    continue
                 _emit(
                     on_progress,
                     "tag",
@@ -1407,7 +1480,6 @@ class TagService:
                     current=idx,
                     total=len(files),
                 )
-                cur_title, cur_artist, cur_bvid = read_audio_tags(fp)
                 linked = (
                     self.db.find_by_audio_rel_path(rel)
                     if not Path(rel).is_absolute()
@@ -1437,6 +1509,12 @@ class TagService:
             if owns_lookup and lookup is not None:
                 lookup.close()
 
+        if skipped_tagged > 0:
+            _emit(
+                on_progress,
+                "tag",
+                f"已跳过 {skipped_tagged} 首带已处理标记的歌曲（零联网）。",
+            )
         return plan
 
     def apply_tags(
@@ -1446,7 +1524,7 @@ class TagService:
         force: bool = False,
         on_progress: ProgressCallback | None = None,
     ) -> TagApplyResult:
-        """按预览计划写入精简 ID3v2.3 标签（仅歌名 + 歌手名 + 保留隐藏 BVID）。"""
+        """按预览计划写入精简 ID3v2.3 标签（仅歌名 + 歌手名 + 保留隐藏 BVID + 已处理标记）。"""
         targets = [
             e
             for e in plan.entries
@@ -1474,10 +1552,49 @@ class TagService:
                     artist=entry.new_artist,
                     bvid=entry.bvid,
                     clean=True,
+                    mark_tagged=True,
                 )
                 result.updated += 1
             except Exception as exc:
                 result.failed += 1
                 result.errors.append(f"{entry.rel_path}：{exc}")
                 _emit(on_progress, "tag", f"写入标签失败 {fp.name}：{exc}", level="error")
+
+        stamp_only = [
+            e
+            for e in plan.entries
+            if not force
+            and e.status == "unchanged"
+            and e.source != "已标记"
+            and e.new_title
+            and e.new_artist
+        ]
+        stamped = 0
+        for entry in stamp_only:
+            fp = self._resolve_target_path(entry.rel_path)
+            if not fp.exists():
+                continue
+            try:
+                write_audio_tags(
+                    fp,
+                    title=entry.new_title,
+                    artist=entry.new_artist,
+                    bvid=entry.bvid,
+                    clean=True,
+                    mark_tagged=True,
+                )
+                stamped += 1
+            except Exception as exc:
+                _emit(
+                    on_progress,
+                    "tag",
+                    f"补打已处理标记失败 {fp.name}：{exc}",
+                    level="warning",
+                )
+        if stamped > 0:
+            _emit(
+                on_progress,
+                "tag",
+                f"已为 {stamped} 首原已一致歌曲补打已处理标记，后续将直接跳过。",
+            )
         return result
