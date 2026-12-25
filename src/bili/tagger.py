@@ -142,7 +142,13 @@ _SPECIAL_VERSION_WORDS: tuple[str, ...] = (
 )
 
 _LEADING_INDEX_RE = re.compile(
-    r"^(?:第\s*\d{1,3}\s*[pP期集话]|P\s*0*\d{1,3}|0\d{2,4}|\d{1,3})(?:[\.\-_\s、:：]+)",
+    r"^(?:"
+    r"第\s*\d{1,3}\s*[pP期集话][\.\-_\s、:：]*"
+    r"|P\s*0*\d{1,3}[\.\-_\s、:：]+"
+    r"|0\d{1,4}[\.\-_\s、:：]+"
+    r"|\d{1,3}[\._、:：]+\s*"
+    r"|\d{1,3}\s*[-–—－]\s*"
+    r")",
     re.IGNORECASE,
 )
 _BRACKET_BLOCK_RE = re.compile(r"([\[【(（][^\]】)）]*[\]】)）])")
@@ -496,7 +502,8 @@ def parse_local_hint(
     # 1. 若含书名号《歌名》，优先提取歌名，并严格判断外侧是否为歌手名（过滤推荐文案）
     book_match = _BOOK_TITLE_RE.search(base)
     if book_match:
-        song = _clean_song_token(book_match.group(1))
+        raw_book_song = _LEADING_INDEX_RE.sub("", book_match.group(1).strip()).strip()
+        song = _clean_song_token(raw_book_song)
         outside = (base[: book_match.start()] + " " + base[book_match.end() :]).strip()
         outside_clean = _strip_noise_brackets(outside, drop_all_trailing_bracket=bool(singers))
         outside_clean = _CONNECTOR_TRIM_RE.sub("", outside_clean).strip()
@@ -533,7 +540,8 @@ def parse_local_hint(
     if not singers:
         sq_match = _SQUARE_TITLE_RE.search(base)
         if sq_match:
-            inner = _clean_song_token(sq_match.group(1))
+            raw_sq_song = _LEADING_INDEX_RE.sub("", sq_match.group(1).strip()).strip()
+            inner = _clean_song_token(raw_sq_song)
             outside = (base[: sq_match.start()] + " " + base[sq_match.end() :]).strip()
             if (
                 inner
@@ -1202,8 +1210,6 @@ class TagService:
         finally:
             if lookup is not None and lookup.warnings:
                 plan.warnings.extend(lookup.warnings)
-                for w in lookup.warnings:
-                    _emit(on_progress, "tag", f"联网告警：{w}", level="warning")
             if owns_lookup and lookup is not None:
                 lookup.close()
 

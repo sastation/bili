@@ -143,6 +143,16 @@ def test_parse_local_hint_vsinger_and_pop() -> None:
     assert h10.song_hint == "In The Shadow Of The Sun"
     assert h10.artist_hint == ""
 
+    # 书名号内前置编号剥离，同时保护数字开头真实歌名
+    assert parse_local_hint("《001.隐形的翅膀》").song_hint == "隐形的翅膀"
+    assert (
+        parse_local_hint("《009.同桌的你(95年红星版)》").song_hint == "同桌的你(95年红星版)"
+    )
+    assert parse_local_hint("《100.一万次悲伤》").song_hint == "一万次悲伤"
+    assert parse_local_hint("《7 Years》").song_hint == "7 Years"
+    assert parse_local_hint("《21 Guns》").song_hint == "21 Guns"
+    assert parse_local_hint("《10,000 Hours》").song_hint == "10,000 Hours"
+
 
 def test_real_classic_pop_variants_and_provider_circuit_breaker() -> None:
     qq_map = {
