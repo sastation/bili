@@ -1195,10 +1195,11 @@ _VSINGER_PROSE_NOISE_WORDS: tuple[str, ...] = (
 
 def _vsinger_song_needs_online_check(song_hint: str) -> bool:
     """判断虚拟歌姬本地提取的歌名是否疑似残留长文案杂讯，需联网兜底。"""
-    if len(song_hint) > 18:
-        return True
     has_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in song_hint)
-    if has_cjk and len(song_hint.split()) >= 3:
+    if has_cjk:
+        if len(song_hint) > 18 or len(song_hint.split()) >= 3:
+            return True
+    elif len(song_hint) > 36:
         return True
     return any(w in song_hint for w in _VSINGER_PROSE_NOISE_WORDS)
 

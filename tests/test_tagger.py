@@ -351,6 +351,9 @@ def test_resolve_vsinger_rules_and_online_fallback() -> None:
                     "artists": [{"name": "洛天依"}, {"name": "言和"}, {"name": "ilem"}],
                 }
             ],
+            "Tell Your World": [
+                {"name": "Tell Your World", "artists": [{"name": "初音未来"}]}
+            ],
         }
     )
     try:
@@ -378,6 +381,18 @@ def test_resolve_vsinger_rules_and_online_fallback() -> None:
         assert e1b.source == "Vsinger规则"
         assert lookup._cache == {}
 
+        # 1b'. 纯外文中等长度歌名（> 18 且 <= 36 字符）：零联网直出
+        e1en = resolve_file_tag(
+            rel_path="audio/【初音未来】World is Mine (Original).mp3",
+            primary_name="【初音未来】World is Mine (Original)",
+            lookup=lookup,
+        )
+        assert e1en.status == "matched"
+        assert e1en.new_title == "World is Mine (Original)"
+        assert e1en.new_artist == "初音未来"
+        assert e1en.source == "Vsinger规则"
+        assert lookup._cache == {}
+
         # 1c. 歌名疑似残留长文案杂讯：触发联网核对捞回干净歌名
         e1c = resolve_file_tag(
             rel_path="audio/【洛天依】权御天下 十周年官方纪念完整版现场.mp3",
@@ -388,6 +403,17 @@ def test_resolve_vsinger_rules_and_online_fallback() -> None:
         assert e1c.new_title == "权御天下"
         assert e1c.new_artist == "洛天依"
         assert e1c.source == "Vsinger+网易云"
+
+        # 1d. 纯外文超长杂讯歌名（> 36 字符）：触发联网回捞干净歌名
+        e1d = resolve_file_tag(
+            rel_path="audio/【初音未来】Tell Your World 10th Anniversary Special Edition.mp3",
+            primary_name="【初音未来】Tell Your World 10th Anniversary Special Edition",
+            lookup=lookup,
+        )
+        assert e1d.status == "matched"
+        assert e1d.new_title == "Tell Your World"
+        assert e1d.new_artist == "初音未来"
+        assert e1d.source == "Vsinger+网易云"
 
         # 2. 本地无歌姬名（纯歌名），经网易云兜底认出多歌姬并剔除 P 主名
         e2 = resolve_file_tag(
