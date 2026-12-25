@@ -473,7 +473,12 @@ class BiliApp(App[None]):
             Static("音频提取与文件名规整", classes="panel-title"),
             Horizontal(
                 Label("目录(可选):", classes="form-label"),
-                Input(placeholder="留空按 SQLite 筛选", id="audio-dir", classes="form-input"),
+                Input(
+                    value=f"{self.ctx.config.audio_path}/",
+                    placeholder="留空默认 audio/，支持相对子目录（如 经典歌曲/合集名）",
+                    id="audio-dir",
+                    classes="form-input",
+                ),
                 classes="form-row",
             ),
             Horizontal(
@@ -743,6 +748,20 @@ class BiliApp(App[None]):
         if not text:
             return None
         return int(text)
+
+    def _resolve_audio_dir(self, dir_raw: str, *, for_extract: bool = False) -> Path | None:
+        """解析音频目录输入：提取模式遇默认 audio/ 回退 SQLite；规整/标签支持相对子目录。"""
+        raw = dir_raw.strip()
+        if not raw:
+            return None
+        p = Path(raw).expanduser()
+        if for_extract:
+            if p.is_absolute() and p.resolve() == self.ctx.config.audio_path.resolve():
+                return None
+            return p
+        if not p.is_absolute():
+            return self.ctx.config.audio_path / p
+        return p
 
     # ---- 按钮事件路由 ----
 
@@ -1120,7 +1139,7 @@ class BiliApp(App[None]):
     def _worker_audio_extract(self, dir_raw: str, fmt_val: str) -> None:
         task_name = "批量提取音频"
         fmt = None if fmt_val == "default" else fmt_val
-        target_dir = Path(dir_raw) if dir_raw else None
+        target_dir = self._resolve_audio_dir(dir_raw, for_extract=True)
         try:
             res = self.ctx.audio.batch_extract(
                 target_dir=target_dir,
@@ -1143,7 +1162,7 @@ class BiliApp(App[None]):
     def _worker_audio_rename_preview(self, dir_raw: str, regex_raw: str) -> None:
         task_name = "预览音频重命名"
         try:
-            target_dir = Path(dir_raw) if dir_raw else None
+            target_dir = self._resolve_audio_dir(dir_raw)
             plan = self.ctx.audio.plan_rename(
                 target_dir=target_dir,
                 custom_regex=regex_raw or None,
@@ -1189,7 +1208,7 @@ class BiliApp(App[None]):
     def _worker_audio_tag_preview(self, dir_raw: str, offline: bool) -> None:
         task_name = "预览音频标签"
         try:
-            target_dir = Path(dir_raw) if dir_raw else None
+            target_dir = self._resolve_audio_dir(dir_raw)
             plan = self.ctx.tagger.plan_tags(
                 target_dir=target_dir,
                 offline=offline,

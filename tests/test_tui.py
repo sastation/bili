@@ -118,6 +118,18 @@ def test_tui_navigation_and_core_workflows(app_config: AppConfig, db: MediaDatab
             # 切换至音频面板执行重命名预览与标签预览/写入流程
             await pilot.press("D")
             assert switcher.current == "panel-audio"
+            audio_dir_input = tui.query_one("#audio-dir", Input)
+            assert audio_dir_input.value == f"{app_config.audio_path}/"
+            assert tui._resolve_audio_dir(audio_dir_input.value, for_extract=True) is None
+            assert (
+                tui._resolve_audio_dir(audio_dir_input.value, for_extract=False)
+                == app_config.audio_path
+            )
+            assert (
+                tui._resolve_audio_dir("经典歌曲/合集A")
+                == app_config.audio_path / "经典歌曲/合集A"
+            )
+            assert tui._resolve_audio_dir("/tmp/custom_audio") == Path("/tmp/custom_audio")
             await pilot.click("#btn-audio-rename-preview")
             await tui.workers.wait_for_complete()
             await pilot.pause(0.1)
