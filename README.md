@@ -133,7 +133,7 @@ uv run bili tui
 uv run bili -c ./config.toml tui
 ```
 
-- **操作方式**：方向键、鼠标点击，按数字键 **`1`–`8`** 快速切换功能，按 **`l`** 随时放大/还原底部日志区，按 **`Ctrl+P`** 切换皮肤主题（所选皮肤自动保存至 `~/.config/bili/tui_state.json` 并于下次启动恢复；也可在 `config.toml` 的 `[tui].theme` 中指定默认皮肤），按 **`q`** 退出。
+- **操作方式**：方向键、鼠标点击，按大写字母 **`A`–`H`**（`Shift+A~H`）快速切换功能，按 **`l`** 随时放大/还原底部日志区，按 **`Ctrl+P`** 切换皮肤主题（所选皮肤自动保存至 `~/.config/bili/tui_state.json` 并于下次启动恢复；也可在 `config.toml` 的 `[tui].theme` 中指定默认皮肤），按 **`q`** 退出。
 - **异步防重入与日志放大**：点击任意异步任务按钮瞬间显示 `⏳` 运行状态并自动禁用耗时按钮防止重复点击（结束或异常后必解锁）；执行下载/同步/提取/弹幕/路径重连预览等长任务时，底部日志区自动放大至 **65% 屏高**（自动换行与滚底），顶部提供“放大/还原日志 (l)”与“清空日志”按钮，空闲时切换左侧菜单自动还原。
 - **左侧 8 项菜单**：
   1. **账号认证**：查看登录态与大会员、终端二维码扫码登录、手动刷新续期
@@ -261,7 +261,7 @@ uv sync --python 3.12
 ## 常见问题（FAQ）
 
 1. **执行 `uv run bili init` 后没在项目目录看到 `config.toml`？**
-   默认生成在 `~/.config/bili/config.toml`（可在 TUI 按 `8` 或运行 `cat ~/.config/bili/config.toml` 查看）。若想放当前目录，请使用 `uv run bili -c ./config.toml init --storage-root <目录>`。
+   默认生成在 `~/.config/bili/config.toml`（可在 TUI 按 `H` 或运行 `cat ~/.config/bili/config.toml` 查看）。若想放当前目录，请使用 `uv run bili -c ./config.toml init --storage-root <目录>`。
 2. **更换电脑或修改外部 SSD 挂载点怎么办？**
    将整个 `<storage_root>` 目录（含 `bili.db`、`video/`、`audio/`）拷走或重新挂载后，只需修改 `config.toml` 中的 `[storage].root`，库内全部相对路径自动生效。
 3. **提示 Cookie 需要续期或历史弹幕无权限？**
@@ -269,7 +269,7 @@ uv sync --python 3.12
 4. **手工 `mv` 归类移动了下载目录，对数据有影响吗？**
    不会触发重复下载（去重依据 `bvid` + `page`）；但库内相对路径会变成旧路径。整理完成后执行 `uv run bili lib relink`（预览）和 `uv run bili lib relink --apply`（或在 TUI 索引页点“预览路径重连 / 确认重连路径”）即可自动重新关联（音频优先按内嵌 `BVID` 标签匹配，视频按父目录+文件名匹配，弹幕 `.ass` 自动跟随视频）。若文件已被删除且希望允许重新下载，可加 `--apply --clean-missing`（或在 TUI 勾选“确认重连时同时重置缺失记录为未下载”）：单侧缺失重置为未下载，若某条目所有本地文件均已删除则顺手清除该空壳记录（内置未挂载空盘防误操作保护）。
 5. **怎么确认 `ffmpeg` 已就绪？**
-   运行 `uv run bili init`（新配置时）或在 TUI 中按 `8` 查看「配置与环境总览」中的 `ffmpeg` 路径。
+   运行 `uv run bili init`（新配置时）或在 TUI 中按 `H` 查看「配置与环境总览」中的 `ffmpeg` 路径。
 6. **纯音频下载与转码流水线怎么调优？**
    下载端始终保持**单路串行**以规避 B 站风控；本地转码默认开启 **2 个 `ffmpeg` 并发进程**（`audio.transcode_workers = 2`），下完一首立刻入后台队列转码并继续下下一首，主线程统一收口写 SQLite。在 NanoPi R4S（RK3399）等 6 核主机上，可将 `audio.transcode_workers` 调整为 `3` 或 `4` 进一步提升吞吐；如需逐首诊断瓶颈，可运行 `uv run python scripts/bench_audio_pipeline.py <BVID或URL> --compare-fast`。
 

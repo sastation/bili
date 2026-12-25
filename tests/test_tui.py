@@ -60,9 +60,19 @@ def test_tui_navigation_and_core_workflows(app_config: AppConfig, db: MediaDatab
             switcher = tui.query_one("#workspace", ContentSwitcher)
             assert switcher.current == "panel-auth"
 
-            # 数字快捷键切换全部关键面板
-            await pilot.press("7")
+            from textual.widgets import ListView
+
+            # 数字键与小写字母均不得误触发面板切换
+            await pilot.press("2")
+            await pilot.press("4")
+            await pilot.press("b")
+            await pilot.press("g")
+            assert switcher.current == "panel-auth"
+
+            # 大写字母快捷键切换并同步左侧菜单高亮
+            await pilot.press("G")
             assert switcher.current == "panel-migrate"
+            assert tui.query_one("#sidebar", ListView).index == 6
 
             # 在 TUI 中触发 downfav.list 导入
             tui.query_one("#mig-downfav-path", Input).value = str(downfav)
@@ -70,7 +80,7 @@ def test_tui_navigation_and_core_workflows(app_config: AppConfig, db: MediaDatab
             assert db.stats()["total"] == 160
 
             # 切换至本地索引面板并执行查询与路径重连
-            await pilot.press("6")
+            await pilot.press("F")
             assert switcher.current == "panel-lib"
             tui.run_lib_query()
             lib_table = tui.query_one("#lib-table", DataTable)
@@ -106,7 +116,7 @@ def test_tui_navigation_and_core_workflows(app_config: AppConfig, db: MediaDatab
             assert db.get_item("BV1tuiMissing", 1) is None
 
             # 切换至音频面板执行重命名预览与标签预览/写入流程
-            await pilot.press("4")
+            await pilot.press("D")
             assert switcher.current == "panel-audio"
             await pilot.click("#btn-audio-rename-preview")
             await tui.workers.wait_for_complete()
@@ -134,7 +144,7 @@ def test_tui_navigation_and_core_workflows(app_config: AppConfig, db: MediaDatab
             assert tui._last_tag_plan is None
 
             # 切换至配置面板检查总览信息
-            await pilot.press("8")
+            await pilot.press("H")
             assert switcher.current == "panel-config"
             tui.refresh_config_summary()
             summary = str(tui.query_one("#config-summary", Static).render())
@@ -190,7 +200,7 @@ def test_tui_log_expand_clear_and_task_lock(app_config: AppConfig, db: MediaData
             await pilot.click("#btn-log-clear")
 
             # 2. 启动长任务：自动放大日志、禁用按钮、防重入拦截
-            await pilot.press("3")
+            await pilot.press("C")
             tui.query_one("#dl-target", Input).value = "BV1test000001"
             await pilot.click("#btn-dl-run")
             await pilot.pause(0.1)
@@ -211,14 +221,14 @@ def test_tui_log_expand_clear_and_task_lock(app_config: AppConfig, db: MediaData
             assert "✓" in str(status.render())
 
             # 空闲时切换左侧菜单，日志区自动还原
-            await pilot.press("6")
+            await pilot.press("F")
             assert not log_box.has_class("expanded")
 
             # 3. 异常任务也必须解锁按钮
             gate.clear()
             started.clear()
             should_fail["flag"] = True
-            await pilot.press("3")
+            await pilot.press("C")
             await pilot.click("#btn-dl-run")
             await pilot.pause(0.1)
             assert dl_btn.disabled is True
@@ -297,7 +307,7 @@ def test_tui_quit_confirmation_while_task_running(app_config: AppConfig, db: Med
         try:
             async with tui.run_test(size=(120, 40)) as pilot:
                 dl_btn = tui.query_one("#btn-dl-run", Button)
-                await pilot.press("3")
+                await pilot.press("C")
                 tui.query_one("#dl-target", Input).value = "BV1quitTest01"
                 await pilot.click("#btn-dl-run")
                 await pilot.pause(0.1)
@@ -365,7 +375,7 @@ def test_tui_fav_sync_logs_error_list_at_end(app_config: AppConfig, db: MediaDat
 
     async def _run() -> None:
         async with tui.run_test(size=(120, 40)) as pilot:
-            await pilot.press("2")
+            await pilot.press("B")
             tui.query_one("#fav-input", Input).value = "经典歌曲"
             await pilot.click("#btn-fav-sync")
             await tui.workers.wait_for_complete()

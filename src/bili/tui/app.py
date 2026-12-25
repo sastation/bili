@@ -42,14 +42,14 @@ from bili.models import BiliError, ClaimPlan, ProgressEvent, RelinkPlan, RenameP
 from bili.tui.context import AppContext
 
 MENU_ITEMS: list[tuple[str, str]] = [
-    ("panel-auth", "1. 账号认证"),
-    ("panel-fav", "2. 收藏夹同步"),
-    ("panel-dl", "3. 单视频/合集下载"),
-    ("panel-audio", "4. 音频提取与规整"),
-    ("panel-danmaku", "5. 弹幕直出 ASS"),
-    ("panel-lib", "6. 本地索引管理"),
-    ("panel-migrate", "7. 存量迁移与防重"),
-    ("panel-config", "8. 配置与环境总览"),
+    ("panel-auth", "A. 账号认证"),
+    ("panel-fav", "B. 收藏夹同步"),
+    ("panel-dl", "C. 单视频/合集下载"),
+    ("panel-audio", "D. 音频提取与规整"),
+    ("panel-danmaku", "E. 弹幕直出 ASS"),
+    ("panel-lib", "F. 本地索引管理"),
+    ("panel-migrate", "G. 存量迁移与防重"),
+    ("panel-config", "H. 配置与环境总览"),
 ]
 
 ASYNC_BUTTON_IDS: tuple[str, ...] = (
@@ -283,14 +283,14 @@ class BiliApp(App[None]):
     BINDINGS = [
         Binding("q", "quit", "退出"),
         Binding("l", "toggle_log", "放大/还原日志"),
-        Binding("1", "switch_panel('panel-auth')", "认证", show=False),
-        Binding("2", "switch_panel('panel-fav')", "收藏夹", show=False),
-        Binding("3", "switch_panel('panel-dl')", "下载", show=False),
-        Binding("4", "switch_panel('panel-audio')", "音频", show=False),
-        Binding("5", "switch_panel('panel-danmaku')", "弹幕", show=False),
-        Binding("6", "switch_panel('panel-lib')", "索引", show=False),
-        Binding("7", "switch_panel('panel-migrate')", "迁移", show=False),
-        Binding("8", "switch_panel('panel-config')", "配置", show=False),
+        Binding("A", "switch_panel('panel-auth')", "认证", show=False),
+        Binding("B", "switch_panel('panel-fav')", "收藏夹", show=False),
+        Binding("C", "switch_panel('panel-dl')", "下载", show=False),
+        Binding("D", "switch_panel('panel-audio')", "音频", show=False),
+        Binding("E", "switch_panel('panel-danmaku')", "弹幕", show=False),
+        Binding("F", "switch_panel('panel-lib')", "索引", show=False),
+        Binding("G", "switch_panel('panel-migrate')", "迁移", show=False),
+        Binding("H", "switch_panel('panel-config')", "配置", show=False),
     ]
 
     def __init__(self, context: AppContext) -> None:
@@ -337,7 +337,10 @@ class BiliApp(App[None]):
         self._init_tables()
         self._restore_saved_theme()
         self.theme_changed_signal.subscribe(self, self._on_theme_changed)
-        self.log_msg("info", "欢迎使用 bili-manager TUI，左侧菜单或按数字键 1-8 切换功能。")
+        self.log_msg(
+            "info",
+            "欢迎使用 bili-manager TUI，点击左侧菜单或按大写字母 A-H（Shift+A~H）切换功能。",
+        )
         self.refresh_config_summary()
 
     def _restore_saved_theme(self) -> None:
@@ -641,6 +644,12 @@ class BiliApp(App[None]):
 
     def action_switch_panel(self, panel_id: str) -> None:
         self.query_one("#workspace", ContentSwitcher).current = panel_id
+        sidebar = self.query_one("#sidebar", ListView)
+        for idx, (pid, _) in enumerate(MENU_ITEMS):
+            if pid == panel_id:
+                if sidebar.index != idx:
+                    sidebar.index = idx
+                break
         if self._busy_task is None and self._log_expanded:
             self.set_log_expanded(False)
 
