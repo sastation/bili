@@ -456,17 +456,21 @@ class Downloader:
         audio_only: bool,
         out_dir: Path,
     ) -> DownloadPlanItem | None:
+        existing = self.db.get_item(bvid, page)
         if "已失效视频" in title:
-            self.db.update_video_status(bvid, page, "invalid", note="收藏夹显示已失效视频")
+            keep_local = bool(existing and existing.video_rel_path)
+            if keep_local:
+                self.db.update_note(bvid, page, "收藏夹显示已失效视频（保留本地记录）")
+            else:
+                self.db.update_video_status(bvid, page, "invalid", note="收藏夹显示已失效视频")
             return DownloadPlanItem(
                 bvid=bvid,
                 page=page,
-                title=title,
+                title=(existing.title if keep_local and existing and existing.title else title),
                 action="skip_invalid",
                 reason="已失效视频",
             )
 
-        existing = self.db.get_item(bvid, page)
         if existing:
             if existing.video_status == "ignored":
                 return DownloadPlanItem(
@@ -998,21 +1002,36 @@ class Downloader:
                 )
 
                 if "已失效视频" in title:
-                    self.db.upsert_metadata(
-                        bvid=bvid,
-                        page=1,
-                        title=title,
-                        uploader=uploader,
-                        source_fav_id=folder.media_id,
-                        source_fav_name=folder.title,
-                    )
-                    self.db.update_video_status(bvid, 1, "invalid", note="收藏夹显示已失效视频")
-                    summary.items.append(
-                        DownloadPlanItem(
+                    existing = self.db.get_item(bvid, 1)
+                    keep_local = bool(existing and existing.video_rel_path)
+                    if keep_local:
+                        self.db.update_note(bvid, 1, "收藏夹显示已失效视频（保留本地记录）")
+                    else:
+                        self.db.upsert_metadata(
                             bvid=bvid,
                             page=1,
                             title=title,
                             uploader=uploader,
+                            source_fav_id=folder.media_id,
+                            source_fav_name=folder.title,
+                        )
+                        self.db.update_video_status(
+                            bvid, 1, "invalid", note="收藏夹显示已失效视频"
+                        )
+                    summary.items.append(
+                        DownloadPlanItem(
+                            bvid=bvid,
+                            page=1,
+                            title=(
+                                existing.title
+                                if keep_local and existing and existing.title
+                                else title
+                            ),
+                            uploader=(
+                                existing.uploader
+                                if keep_local and existing and existing.uploader
+                                else uploader
+                            ),
                             action="skip_invalid",
                             reason="已失效视频",
                         )

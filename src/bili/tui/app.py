@@ -749,16 +749,12 @@ class BiliApp(App[None]):
             return None
         return int(text)
 
-    def _resolve_audio_dir(self, dir_raw: str, *, for_extract: bool = False) -> Path | None:
-        """解析音频目录输入：提取模式遇默认 audio/ 回退 SQLite；规整/标签支持相对子目录。"""
+    def _resolve_audio_dir(self, dir_raw: str) -> Path | None:
+        """解析音频目录输入：相对子目录统一相对于 config.audio_path 解析。"""
         raw = dir_raw.strip()
         if not raw:
             return None
         p = Path(raw).expanduser()
-        if for_extract:
-            if p.is_absolute() and p.resolve() == self.ctx.config.audio_path.resolve():
-                return None
-            return p
         if not p.is_absolute():
             return self.ctx.config.audio_path / p
         return p
@@ -814,9 +810,17 @@ class BiliApp(App[None]):
                 )
         elif bid == "btn-audio-extract":
             dir_raw = self.query_one("#audio-dir", Input).value.strip()
+            target_dir = self._resolve_audio_dir(dir_raw)
+            if target_dir is None or target_dir.resolve() == self.ctx.config.audio_path.resolve():
+                self.log_msg(
+                    "warning",
+                    "请先在目录框中指定具体的子目录名（如 经典歌曲），"
+                    "避免在 audio/ 根目录误扫全库。",
+                )
+                return
             fmt_val = str(self.query_one("#audio-format", Select).value)
             if self._begin_task("批量提取音频", expand_log=True):
-                self._worker_audio_extract(dir_raw, fmt_val)
+                self._worker_audio_extract(target_dir, fmt_val)
         elif bid == "btn-audio-rename-preview":
             dir_raw = self.query_one("#audio-dir", Input).value.strip()
             regex_raw = self.query_one("#audio-regex", Input).value.strip()
@@ -1136,14 +1140,13 @@ class BiliApp(App[None]):
             self.call_from_thread(self._end_task, task_name)
 
     @work(thread=True)
-    def _worker_audio_extract(self, dir_raw: str, fmt_val: str) -> None:
+    def _worker_audio_extract(self, target_dir: Path, fmt_val: str) -> None:
         task_name = "批量提取音频"
         fmt = None if fmt_val == "default" else fmt_val
-        target_dir = self._resolve_audio_dir(dir_raw, for_extract=True)
         try:
             res = self.ctx.audio.batch_extract(
                 target_dir=target_dir,
-                missing_only=target_dir is None,
+                missing_only=False,
                 output_format=fmt,
                 on_progress=self._emit_from_worker,
             )

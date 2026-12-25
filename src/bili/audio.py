@@ -484,7 +484,8 @@ class AudioService:
             )
             out_dir = self.config.audio_path / fav_sub if fav_sub else self.config.audio_path
         dst_path = out_dir / f"{src_path.stem}.{fmt}"
-        title = (item.part_title if item.part_title else "") or item.title or dst_path.stem
+        valid_title = item.title if item.title and "已失效视频" not in item.title else ""
+        title = (item.part_title if item.part_title else "") or valid_title or dst_path.stem
         return AudioTranscodeJob(
             bvid=item.bvid,
             page=item.page,
@@ -646,6 +647,25 @@ class AudioService:
         self.commit_transcode_result(job, rel, elapsed, on_progress=on_progress)
         return job.dst_path
 
+    def _resolve_extract_source_dir(self, target_dir: Path) -> tuple[Path, bool]:
+        """解析提取源目录；传入音频子目录时自动反查对应的 video/ 目录。"""
+        raw = target_dir.expanduser()
+        audio_root = self.config.audio_path.resolve()
+        resolved = raw.resolve()
+        if resolved == audio_root:
+            raise ExternalToolError(
+                "请先指定具体的子目录名（如 经典歌曲），避免在 audio/ 根目录误扫全库。"
+            )
+        if resolved.is_relative_to(audio_root):
+            rel_sub = resolved.relative_to(audio_root)
+            scan = self.config.video_path / rel_sub
+            if not scan.exists():
+                raise ExternalToolError(f"未找到对应的视频源目录：{scan}")
+            return scan, True
+        if not raw.exists():
+            raise ExternalToolError(f"指定目录不存在：{raw}")
+        return raw, False
+
     def batch_extract(
         self,
         *,
@@ -661,12 +681,14 @@ class AudioService:
         jobs: list[AudioTranscodeJob] = []
 
         if target_dir is not None:
-            scan = target_dir.expanduser()
-            if not scan.exists():
-                raise ExternalToolError(f"指定目录不存在：{scan}")
+            scan, from_audio_mirror = self._resolve_extract_source_dir(target_dir)
+            if from_audio_mirror:
+                _emit(on_progress, "audio", f"已由音频目录反查对应视频目录：{scan}")
             videos = sorted(
                 p for p in scan.rglob("*") if p.is_file() and p.suffix.lower() in VIDEO_EXTS
             )
+            video_root = self.config.video_path.resolve()
+            scan_resolved = scan.resolve()
             _emit(
                 on_progress,
                 "audio",
@@ -674,7 +696,34 @@ class AudioService:
                 total=len(videos),
             )
             for idx, vfile in enumerate(videos, start=1):
-                dst_path = self.config.audio_path / f"{vfile.stem}.{fmt}"
+                vfile_resolved = vfile.resolve()
+                if vfile_resolved.is_relative_to(video_root):
+                    rel_parent = vfile_resolved.relative_to(video_root).parent
+                else:
+                    rel_parent = vfile_resolved.relative_to(scan_resolved).parent
+                dst_path = self.config.audio_path / rel_parent / f"{vfile.stem}.{fmt}"
+
+                linked_item: MediaItem | None = None
+                try:
+                    video_rel = self.config.to_rel_path(vfile)
+                except ValueError:
+                    video_rel = ""
+                if video_rel:
+                    linked_item = self.db.find_by_video_rel_path(video_rel)
+
+                if linked_item and linked_item.audio_rel_path:
+                    existing_audio = self.config.resolve_rel_path(linked_item.audio_rel_path)
+                    if existing_audio.exists():
+                        result.skipped += 1
+                        _emit(
+                            on_progress,
+                            "audio",
+                            f"已存在跳过（库记录）：{linked_item.audio_rel_path}",
+                            current=idx,
+                            total=len(videos),
+                        )
+                        continue
+
                 if dst_path.exists():
                     result.skipped += 1
                     _emit(
@@ -692,22 +741,46 @@ class AudioService:
                     current=idx,
                     total=len(videos),
                 )
-                jobs.append(
-                    AudioTranscodeJob(
-                        bvid="",
-                        page=1,
-                        src_path=vfile,
-                        dst_path=dst_path,
-                        fmt=fmt,
-                        title=vfile.stem,
-                        artist="",
-                        delete_src=False,
-                        status_on_done="extracted",
-                        display_title=vfile.name,
-                        write_db=False,
-                        clean_tags=False,
+                if linked_item is not None:
+                    valid_title = (
+                        linked_item.title
+                        if linked_item.title and "已失效视频" not in linked_item.title
+                        else ""
                     )
-                )
+                    tag_title = linked_item.part_title or valid_title or vfile.stem
+                    jobs.append(
+                        AudioTranscodeJob(
+                            bvid=linked_item.bvid,
+                            page=linked_item.page,
+                            src_path=vfile,
+                            dst_path=dst_path,
+                            fmt=fmt,
+                            title=tag_title,
+                            artist=linked_item.uploader,
+                            delete_src=False,
+                            status_on_done="extracted",
+                            display_title=vfile.name,
+                            write_db=True,
+                            clean_tags=True,
+                        )
+                    )
+                else:
+                    jobs.append(
+                        AudioTranscodeJob(
+                            bvid="",
+                            page=1,
+                            src_path=vfile,
+                            dst_path=dst_path,
+                            fmt=fmt,
+                            title=vfile.stem,
+                            artist="",
+                            delete_src=False,
+                            status_on_done="extracted",
+                            display_title=vfile.name,
+                            write_db=False,
+                            clean_tags=True,
+                        )
+                    )
         else:
             items = self.db.query_items(fav=fav, missing_audio=missing_only or not fav)
             candidates = [i for i in items if i.video_rel_path]

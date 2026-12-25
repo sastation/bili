@@ -429,3 +429,87 @@ def test_batch_extract_concurrent_workers_updates_db_and_logs_elapsed(
     done_msgs = [e.message for e in events if "提取音频完成：" in e.message]
     assert len(done_msgs) == 2
     assert all("耗时 " in m and "s）" in m for m in done_msgs)
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="需要 ffmpeg")
+def test_batch_extract_from_audio_subdir_mirrors_video_and_dedups(
+    app_config: AppConfig, db: MediaDatabase
+) -> None:
+    from bili.models import ExternalToolError
+
+    app_config.audio.output_format = "mp3"
+    app_config.audio.transcode_workers = 1
+    svc = AudioService(app_config, db)
+
+    # 1. 音频根目录必须拦截提示指定子目录
+    with pytest.raises(ExternalToolError, match="子目录名"):
+        svc.batch_extract(target_dir=app_config.audio_path)
+
+    # 2. 对应的 video 子目录不存在时给出明确提示
+    with pytest.raises(ExternalToolError, match="未找到对应的视频源目录"):
+        svc.batch_extract(target_dir=app_config.audio_path / "不存在的分类")
+
+    # 3. 准备 4 类视频：
+    #    - 孤儿嵌套视频（未入库）
+    #    - 库中已标记 invalid 且标题被覆盖为“已失效视频”的本地视频
+    #    - 镜像目标已存在的视频（应跳过）
+    #    - 库中已有改名后音频且磁盘存在的视频（应跳过）
+    orphan = _make_sample_mp4(app_config.video_path / "经典歌曲" / "合集A" / "老歌.mp4")
+    tracked_invalid = _make_sample_mp4(app_config.video_path / "经典歌曲" / "失效但有文件.mp4")
+    db.upsert_metadata(
+        bvid="BV1invLocal01",
+        page=1,
+        title="已失效视频",
+        uploader="老歌手",
+        source_fav_name="经典歌曲",
+    )
+    db.update_video_status(
+        "BV1invLocal01", 1, "invalid", app_config.to_rel_path(tracked_invalid)
+    )
+
+    _make_sample_mp4(app_config.video_path / "经典歌曲" / "已存在同名.mp4")
+    mirrored_existing = app_config.audio_path / "经典歌曲" / "已存在同名.mp3"
+    mirrored_existing.parent.mkdir(parents=True, exist_ok=True)
+    mirrored_existing.write_bytes(b"existing-mp3")
+
+    renamed_src = _make_sample_mp4(app_config.video_path / "经典歌曲" / "【合集】《后来》.mp4")
+    renamed_audio = app_config.audio_path / "经典歌曲" / "后来.mp3"
+    renamed_audio.write_bytes(b"renamed-mp3")
+    db.upsert_metadata(bvid="BV1renamed001", page=1, title="后来", uploader="刘若英")
+    db.update_video_status("BV1renamed001", 1, "downloaded", app_config.to_rel_path(renamed_src))
+    db.update_audio_status(
+        "BV1renamed001", 1, "extracted", app_config.to_rel_path(renamed_audio), "mp3"
+    )
+
+    events: list[ProgressEvent] = []
+    res = svc.batch_extract(
+        target_dir=app_config.audio_path / "经典歌曲",
+        output_format="mp3",
+        on_progress=events.append,
+    )
+    assert res.processed == 2
+    assert res.skipped == 2
+    assert res.failed == 0
+    assert any("已由音频目录反查对应视频目录" in e.message for e in events)
+
+    orphan_out = app_config.audio_path / "经典歌曲" / "合集A" / "老歌.mp3"
+    assert orphan.exists()
+    assert orphan_out.exists()
+    assert not (app_config.audio_path / "老歌.mp3").exists()
+    orphan_id3 = ID3(orphan_out)
+    assert orphan_id3.version == (2, 3, 0)
+    assert str(orphan_id3["TIT2"]) == "老歌"
+
+    inv_out = app_config.audio_path / "经典歌曲" / "失效但有文件.mp3"
+    assert inv_out.exists()
+    inv_id3 = ID3(inv_out)
+    assert inv_id3.version == (2, 3, 0)
+    assert str(inv_id3["TIT2"]) == "失效但有文件"
+    assert str(inv_id3["TPE1"]) == "老歌手"
+    assert str(inv_id3["TXXX:BVID"]) == "BV1invLocal01"
+
+    inv_item = db.get_item("BV1invLocal01", 1)
+    assert inv_item is not None
+    assert inv_item.audio_status == "extracted"
+    assert inv_item.audio_rel_path == "audio/经典歌曲/失效但有文件.mp3"
+    assert not (app_config.audio_path / "经典歌曲" / "【合集】《后来》.mp3").exists()

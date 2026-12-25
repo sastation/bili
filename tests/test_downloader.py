@@ -574,3 +574,53 @@ def test_async_audio_transcode_pipeline_overlaps_and_isolates_error(
     assert db.get_item("BV1pipe000003", 2).audio_status == "failed"  # type: ignore[union-attr]
     assert db.get_item("BV1pipe000003", 3).audio_status == "downloaded"  # type: ignore[union-attr]
     assert not (app_config.storage_root / ".tmp_audio" / "BV1pipe000003_p2.m4a").exists()
+
+
+def test_sync_favorite_invalid_preserves_existing_local_video_metadata(
+    app_config: AppConfig, db: MediaDatabase
+) -> None:
+    local_video = app_config.video_path / "Ai" / "珍藏老歌.mp4"
+    local_video.parent.mkdir(parents=True, exist_ok=True)
+    local_video.write_bytes(b"mp4")
+    db.upsert_metadata(
+        bvid="BV1kept00001",
+        page=1,
+        title="珍藏老歌",
+        uploader="原UP主",
+        source_fav_name="Ai",
+    )
+    db.update_video_status("BV1kept00001", 1, "downloaded", app_config.to_rel_path(local_video))
+
+    medias = [
+        {"bvid": "BV1kept00001", "title": "已失效视频", "upper": {"name": "未知"}, "page": 1},
+        {"bvid": "BV1gone00001", "title": "已失效视频", "upper": {"name": "未知"}, "page": 1},
+    ]
+    calls: list[dict[str, Any]] = []
+    dl = Downloader(
+        app_config,
+        db,
+        _FakeApi(medias),  # type: ignore[arg-type]
+        _FakeAuth(),  # type: ignore[arg-type]
+        yt_dlp_factory=lambda opts: _FakeYdl(opts, calls),
+    )
+
+    summary = dl.sync_favorite("Ai")
+    assert summary.invalid == 2
+    assert summary.skipped == 2
+    assert calls == []
+
+    kept = db.get_item("BV1kept00001", 1)
+    assert kept is not None
+    assert kept.title == "珍藏老歌"
+    assert kept.uploader == "原UP主"
+    assert kept.video_status == "downloaded"
+    assert "保留本地记录" in kept.note
+
+    kept_plan = next(i for i in summary.items if i.bvid == "BV1kept00001")
+    assert kept_plan.title == "珍藏老歌"
+    assert kept_plan.uploader == "原UP主"
+
+    gone = db.get_item("BV1gone00001", 1)
+    assert gone is not None
+    assert gone.video_status == "invalid"
+    assert gone.title == "已失效视频"

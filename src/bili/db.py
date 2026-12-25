@@ -276,6 +276,15 @@ class MediaDatabase:
                     (status, norm_rel, status, now, now, bvid, page),
                 )
 
+    def update_note(self, bvid: str, page: int, note: str) -> int:
+        now = utc_now_iso()
+        with self.conn:
+            cur = self.conn.execute(
+                "UPDATE media_items SET note = ?, updated_at = ? WHERE bvid = ? AND page = ?",
+                (note, now, bvid, page),
+            )
+            return cur.rowcount
+
     def update_audio_status(
         self,
         bvid: str,
@@ -446,6 +455,13 @@ class MediaDatabase:
         norm = _assert_relative_posix(rel_path)
         row = self.conn.execute(
             "SELECT * FROM media_items WHERE audio_rel_path = ?", (norm,)
+        ).fetchone()
+        return _row_to_media_item(row) if row else None
+
+    def find_by_video_rel_path(self, rel_path: str) -> MediaItem | None:
+        norm = _assert_relative_posix(rel_path)
+        row = self.conn.execute(
+            "SELECT * FROM media_items WHERE video_rel_path = ?", (norm,)
         ).fetchone()
         return _row_to_media_item(row) if row else None
 

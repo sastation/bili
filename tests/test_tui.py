@@ -120,11 +120,8 @@ def test_tui_navigation_and_core_workflows(app_config: AppConfig, db: MediaDatab
             assert switcher.current == "panel-audio"
             audio_dir_input = tui.query_one("#audio-dir", Input)
             assert audio_dir_input.value == f"{app_config.audio_path}/"
-            assert tui._resolve_audio_dir(audio_dir_input.value, for_extract=True) is None
-            assert (
-                tui._resolve_audio_dir(audio_dir_input.value, for_extract=False)
-                == app_config.audio_path
-            )
+            assert tui._resolve_audio_dir("") is None
+            assert tui._resolve_audio_dir(audio_dir_input.value) == app_config.audio_path
             assert (
                 tui._resolve_audio_dir("经典歌曲/合集A")
                 == app_config.audio_path / "经典歌曲/合集A"
@@ -395,6 +392,57 @@ def test_tui_fav_sync_logs_error_list_at_end(app_config: AppConfig, db: MediaDat
             log_text = "\n".join(line.text for line in tui.query_one("#log-panel", RichLog).lines)
             assert "失败明细" in log_text
             assert "1. BV1bad00001 (P3) 坏分P：源文件不含音频轨" in log_text
+            await pilot.press("q")
+
+    asyncio.run(_run())
+    ctx.api.close()
+
+
+def test_tui_audio_extract_requires_subdir_and_passes_resolved_dir(
+    app_config: AppConfig, db: MediaDatabase
+) -> None:
+    from textual.widgets import RichLog
+
+    from bili.audio import AudioService, AudioTaskResult
+
+    calls: list[dict[str, object]] = []
+
+    class _SpyAudioService(AudioService):
+        def batch_extract(self, **kwargs):  # type: ignore[override]
+            calls.append(kwargs)
+            return AudioTaskResult(processed=1, skipped=0, failed=0)
+
+    ctx = _make_ctx(app_config, db)
+    ctx.audio = _SpyAudioService(app_config, db, ctx.api)
+    tui = BiliApp(ctx)
+
+    async def _run() -> None:
+        async with tui.run_test(size=(120, 40)) as pilot:
+            await pilot.press("D")
+            dir_input = tui.query_one("#audio-dir", Input)
+
+            # 1. 默认 audio/ 根目录点击提取：拦截提示，不触发扫描
+            assert dir_input.value == f"{app_config.audio_path}/"
+            await pilot.click("#btn-audio-extract")
+            await pilot.pause(0.1)
+            assert calls == []
+            log_text = "\n".join(line.text for line in tui.query_one("#log-panel", RichLog).lines)
+            assert "子目录名" in log_text
+
+            # 2. 留空同样拦截提示
+            dir_input.value = ""
+            await pilot.click("#btn-audio-extract")
+            await pilot.pause(0.1)
+            assert calls == []
+
+            # 3. 填入相对子目录名：解析为 audio_path/<子目录> 并调用 batch_extract
+            dir_input.value = "经典歌曲"
+            await pilot.click("#btn-audio-extract")
+            await tui.workers.wait_for_complete()
+            await pilot.pause(0.1)
+            assert len(calls) == 1
+            assert calls[0]["target_dir"] == app_config.audio_path / "经典歌曲"
+            assert calls[0]["missing_only"] is False
             await pilot.press("q")
 
     asyncio.run(_run())
