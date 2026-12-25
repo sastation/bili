@@ -142,12 +142,83 @@ _SPECIAL_VERSION_WORDS: tuple[str, ...] = (
 )
 
 _LEADING_INDEX_RE = re.compile(
-    r"^(?:第\s*\d{1,3}\s*[pP期集话]|P\s*0*\d{1,3}|\d{1,3})(?:[\.\-_\s、:：]+)",
+    r"^(?:第\s*\d{1,3}\s*[pP期集话]|P\s*0*\d{1,3}|0\d{2,4}|\d{1,3})(?:[\.\-_\s、:：]+)",
     re.IGNORECASE,
 )
 _BRACKET_BLOCK_RE = re.compile(r"([\[【(（][^\]】)）]*[\]】)）])")
 _BOOK_TITLE_RE = re.compile(r"《([^《》]+)》")
+_SQUARE_TITLE_RE = re.compile(r"【([^【】]+)】")
+_COPY_OR_PART_SUFFIX_RE = re.compile(r"\s*[\(（](?:P\d+|\d+)[\)）]\s*$", re.IGNORECASE)
+_TRUNCATED_OPEN_BRACKET_RE = re.compile(r"\s*[\[\(【（][^\]\)】）]*$")
+_TRAILING_PARENS_RE = re.compile(r"\s*[\(（][^\)）]*[\)）]\s*$")
 _DASH_SPLIT_RE = re.compile(r"\s*[-–—－]\s*")
+_ENGLISH_WITH_CN_SUFFIX_RE = re.compile(
+    r"^([A-Za-z0-9'’\s,\.&!\?\-]+?)\s+([\u4e00-\u9fff].*)$"
+)
+_APOSTROPHE_HYPHEN_RE = re.compile(
+    r"\b(don|can|won|isn|aren|wasn|weren|didn|doesn|haven|hasn|hadn|wouldn|couldn|shouldn|ain)-t\b"
+    r"|\b(i)-m\b"
+    r"|\b(it|that|what|there|here|he|she|let|who|everyone|someone)-s\b"
+    r"|\b(you|we|they)-re\b"
+    r"|\b(i|you|we|they)-ve\b"
+    r"|\b(i|you|we|they|he|she|it)-ll\b"
+    r"|\b(i|you|we|they|he|she)-d\b",
+    re.IGNORECASE,
+)
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+_YEAR_DESC_RE = re.compile(r"(?:19|20)\d{2}\s*年")
+_PROSE_PUNCT_RE = re.compile(r"[“”\"!！?？。，,~～%：:;；]")
+_PROSE_KEYWORDS: tuple[str, ...] = (
+    "这首歌",
+    "一首",
+    "单曲",
+    "热门",
+    "经典",
+    "神曲",
+    "天籁",
+    "听过",
+    "好听",
+    "喜欢",
+    "循环",
+    "结婚",
+    "开车",
+    "跑步",
+    "夏天",
+    "悲伤",
+    "心痛",
+    "温柔",
+    "嗓音",
+    "感觉",
+    "治愈",
+    "释怀",
+    "直击",
+    "宝藏",
+    "音乐",
+    "发表",
+    "年代",
+    "英文歌",
+    "老歌",
+    "流行",
+    "合集",
+    "精选",
+    "推荐",
+    "必听",
+    "永远",
+    "收藏",
+    "开场",
+    "嗨起来",
+    "满是",
+    "沉迷",
+    "典藏",
+    "建议",
+    "真藏",
+    "超好听",
+    "爱了",
+    "心灵",
+    "歌曲",
+    "旋律",
+    "前奏",
+)
 _NORM_STRIP_RE = re.compile(r"[\s\-–—－_·•'\"‘’“”`~!！?？,，.。:：;；/\\|()（）\[\]【】《》<>]+")
 _CONNECTOR_TRIM_RE = re.compile(
     r"^[\s&＆、×xX/+＋,，:：\-–—－_]+|[\s&＆、×xX/+＋,，:：\-–—－_]+$"
@@ -296,9 +367,101 @@ def _strip_noise_brackets(text: str, *, drop_all_trailing_bracket: bool = False)
 
 
 def _clean_song_token(text: str) -> str:
-    cleaned = _TRAILING_NOISE_RE.sub("", text).strip()
+    cleaned = _COPY_OR_PART_SUFFIX_RE.sub("", text).strip()
+    cleaned = _TRAILING_NOISE_RE.sub("", cleaned).strip()
     cleaned = _CONNECTOR_TRIM_RE.sub("", cleaned).strip()
     return re.sub(r"\s+", " ", cleaned)
+
+
+def _strip_truncated_bracket(text: str) -> str:
+    """移除下载截断产生的未闭合括号尾部（如 `Shots (feat. Broiler) [Bro`）。"""
+    out = text
+    while True:
+        match = _TRUNCATED_OPEN_BRACKET_RE.search(out)
+        if not match:
+            break
+        frag = match.group(0)
+        if any(ch in frag for ch in "])】）"):
+            break
+        out = out[: match.start()].strip()
+    return out
+
+
+def _looks_like_artist(text: str) -> bool:
+    """判断 `《》` 外侧文本是否像真实歌手名，严格过滤推荐语与感叹句。"""
+    t = text.strip()
+    if not t or len(t) > 24:
+        return False
+    if _is_noise_bracket(t):
+        return False
+    if _PROSE_PUNCT_RE.search(t) or _YEAR_DESC_RE.search(t):
+        return False
+    if re.match(r"^\d{1,5}[\.\s、]", t):
+        return False
+    if any(kw in t for kw in _PROSE_KEYWORDS):
+        return False
+    if _CJK_RE.search(t) and len(t) > 12:
+        return False
+    return True
+
+
+def _restore_apostrophes(text: str) -> str:
+    """还原下载文件名清洗时将 `'` 转成 `-` 的常见英文缩写（如 Don-t -> Don't）。"""
+
+    def _repl(match: re.Match[str]) -> str:
+        full = match.group(0)
+        head, tail = full.rsplit("-", 1)
+        return f"{head}'{tail}"
+
+    return _APOSTROPHE_HYPHEN_RE.sub(_repl, text)
+
+
+def _build_song_queries(song_hint: str) -> list[str]:
+    """生成高命中率歌名查询变体（去重保序）。"""
+    queries: list[str] = []
+
+    def _add(q: str) -> None:
+        cleaned = re.sub(r"\s+", " ", q).strip()
+        if cleaned and cleaned.lower() not in {x.lower() for x in queries}:
+            queries.append(cleaned)
+
+    restored = _restore_apostrophes(song_hint)
+    _add(restored)
+    no_paren = _TRAILING_PARENS_RE.sub("", restored).strip()
+    if no_paren and no_paren != restored:
+        _add(no_paren)
+    en_match = _ENGLISH_WITH_CN_SUFFIX_RE.match(no_paren or restored)
+    if en_match:
+        _add(en_match.group(1))
+    return queries
+
+
+def _split_inner_book_pair(song: str) -> tuple[str, str] | None:
+    """识别 `《391&Mangoo-Play》` 或 `《歌手 - 歌名》` 这种写在书名号里的组合。"""
+    if " - " in song or " – " in song or " — " in song:
+        parts = [p.strip() for p in _DASH_SPLIT_RE.split(song) if p.strip()]
+        if len(parts) == 2 and parts[0] and parts[1]:
+            return parts[0], parts[1]
+    if "-" in song and "&" in song:
+        left, right = song.split("-", 1)
+        left, right = left.strip(), right.strip()
+        if left and right and "&" in left:
+            return left, right
+    return None
+
+
+def _base_title_similarity(cand_title: str, target_title: str) -> float:
+    """比较歌名相似度，兼容 `(Acoustic)` / `(Radio Edit)` 等常见后缀。"""
+    cand_norm = _restore_apostrophes(cand_title)
+    target_norm = _restore_apostrophes(target_title)
+    s_full = _similarity(cand_norm, target_norm)
+    cand_base = _TRAILING_PARENS_RE.sub("", cand_norm).strip()
+    target_base = _TRAILING_PARENS_RE.sub("", target_norm).strip()
+    s_base = _similarity(cand_base, target_base) if (cand_base and target_base) else 0.0
+    # 若目标是“英文 中文翻译”，允许纯英文主体高分匹配
+    en_match = _ENGLISH_WITH_CN_SUFFIX_RE.match(target_base)
+    s_en = _similarity(cand_base, en_match.group(1)) if (en_match and cand_base) else 0.0
+    return max(s_full, s_base, s_en)
 
 
 @dataclass(slots=True)
@@ -323,13 +486,14 @@ def parse_local_hint(
     raw = primary_name.strip()
     wants_special = _extract_special_flags(raw)
 
-    # 先去除前置序号（避免 01. 干扰，同时保留 1973 这类 4 位数字）
+    # 先去除前置序号（避免 01. / 00001. 干扰，同时保留 1973 这类无分隔符的 4 位数字）
     base = _LEADING_INDEX_RE.sub("", raw).strip()
+    base = _COPY_OR_PART_SUFFIX_RE.sub("", base).strip()
 
     # 虚拟歌姬优先从主文本检测，其次才看父目录 / 视频主标题
     singers = detect_virtual_singers(base, db_title, parent_name)
 
-    # 1. 若含书名号《歌名》，优先提取歌名，并检查外侧歌手线索
+    # 1. 若含书名号《歌名》，优先提取歌名，并严格判断外侧是否为歌手名（过滤推荐文案）
     book_match = _BOOK_TITLE_RE.search(base)
     if book_match:
         song = _clean_song_token(book_match.group(1))
@@ -344,8 +508,15 @@ def parse_local_hint(
                 virtual_singers=tuple(singers),
                 wants_special_version=wants_special,
             )
+        inner_pair = _split_inner_book_pair(song)
+        if inner_pair is not None:
+            return ParsedHint(
+                raw_title=raw,
+                pair=inner_pair,
+                wants_special_version=wants_special,
+            )
         artist_clean = _clean_song_token(outside_clean)
-        if artist_clean and len(artist_clean) <= 24 and not _is_noise_bracket(artist_clean):
+        if _looks_like_artist(artist_clean):
             return ParsedHint(
                 raw_title=raw,
                 song_hint=song,
@@ -358,12 +529,30 @@ def parse_local_hint(
             wants_special_version=wants_special,
         )
 
-    # 2. 清理杂讯括号
+    # 1b. 若无《》但含非杂讯【歌名】且外侧为推荐语（如【In The Shadow Of The Sun】这是一首...）
+    if not singers:
+        sq_match = _SQUARE_TITLE_RE.search(base)
+        if sq_match:
+            inner = _clean_song_token(sq_match.group(1))
+            outside = (base[: sq_match.start()] + " " + base[sq_match.end() :]).strip()
+            if (
+                inner
+                and not _is_noise_bracket(inner)
+                and outside
+                and not _looks_like_artist(outside)
+            ):
+                return ParsedHint(
+                    raw_title=raw,
+                    song_hint=inner,
+                    wants_special_version=wants_special,
+                )
+
+    # 2. 清理杂讯括号与截断的未闭合括号
     cleaned = _strip_noise_brackets(base, drop_all_trailing_bracket=bool(singers))
+    cleaned = _strip_truncated_bracket(cleaned)
 
     # 3. 命中虚拟歌姬：以本地清洗为主，保留干净歌名
     if singers:
-        # 若有 ` - ` 分隔，剔除只含歌姬名/杂讯的那一侧
         parts = [p.strip() for p in _DASH_SPLIT_RE.split(cleaned) if p.strip()]
         if len(parts) >= 2:
             meaningful: list[str] = []
@@ -383,9 +572,10 @@ def parse_local_hint(
             wants_special_version=wants_special,
         )
 
-    # 4. 流行歌：尝试按 ` - ` 拆分为 (left, right)，交由联网查验确定哪边是歌名/歌手
+    # 4. 流行歌：尝试按 `-` 拆分为 (left, right)，交由联网查验确定哪边是歌名/歌手
     cleaned_no_brackets = re.sub(r"[【\[][^】\]]*[】\]]", " ", cleaned)
     cleaned_no_brackets = re.sub(r"\s+", " ", cleaned_no_brackets).strip()
+    cleaned_no_brackets = _strip_truncated_bracket(cleaned_no_brackets)
     parts = [p.strip() for p in _DASH_SPLIT_RE.split(cleaned_no_brackets) if p.strip()]
     if len(parts) == 2:
         left, right = _clean_song_token(parts[0]), _clean_song_token(parts[1])
@@ -398,7 +588,6 @@ def parse_local_hint(
 
     # 5. 仅剩单段文本作为歌名候选
     song_only = _clean_song_token(cleaned_no_brackets)
-    # 去掉遗留空括号
     song_only = re.sub(r"[()（）]\s*[)）]?", "", song_only).strip()
     return ParsedHint(
         raw_title=raw,
@@ -440,9 +629,10 @@ def _clean_remote_title_for_vsinger(remote_title: str, local_song: str) -> str:
 
 
 class MusicLookupClient:
-    """联网曲库查验客户端（网易云音乐公开搜索 + iTunes Search API 备源）。"""
+    """联网曲库查验客户端（QQ音乐主源 + 网易云 POST+Cookie 备源 + iTunes 熔断备源）。"""
 
-    NETEASE_URL = "https://music.163.com/api/search/get/web"
+    QQ_URL = "https://c.y.qq.com/soso/fcgi-bin/client_search_cp"
+    NETEASE_URL = "https://music.163.com/api/search/get"
     ITUNES_URL = "https://itunes.apple.com/search"
 
     def __init__(
@@ -450,7 +640,7 @@ class MusicLookupClient:
         *,
         client: httpx.Client | None = None,
         timeout_sec: float = 10.0,
-        min_interval_sec: float = 0.35,
+        min_interval_sec: float = 0.2,
     ) -> None:
         self._owns_client = client is None
         self._client = client or httpx.Client(timeout=timeout_sec, follow_redirects=True)
@@ -458,6 +648,8 @@ class MusicLookupClient:
         self._min_interval_sec = min_interval_sec
         self._last_req_ts = 0.0
         self._cache: dict[tuple[str, str], list[SongCandidate]] = {}
+        self._disabled_providers: set[str] = set()
+        self.warnings: list[str] = []
 
     def close(self) -> None:
         if self._owns_client:
@@ -469,6 +661,11 @@ class MusicLookupClient:
     def __exit__(self, *_: object) -> None:
         self.close()
 
+    def _warn_once(self, provider: str, message: str) -> None:
+        if provider not in self._disabled_providers:
+            self._disabled_providers.add(provider)
+            self.warnings.append(message)
+
     def _throttle(self) -> None:
         if self._min_interval_sec <= 0:
             return
@@ -477,20 +674,20 @@ class MusicLookupClient:
             time.sleep(self._min_interval_sec - elapsed)
         self._last_req_ts = time.monotonic()
 
-    def search_netease(self, query: str, *, limit: int = 5) -> list[SongCandidate]:
+    def search_qq(self, query: str, *, limit: int = 5) -> list[SongCandidate]:
         q = query.strip()
-        if not q:
+        if not q or "QQ音乐" in self._disabled_providers:
             return []
-        key = ("netease", q.lower())
+        key = ("qq", q.lower())
         if key in self._cache:
             return self._cache[key]
         self._throttle()
         try:
             resp = self._client.get(
-                self.NETEASE_URL,
-                params={"s": q, "type": 1, "limit": limit, "offset": 0},
+                self.QQ_URL,
+                params={"w": q, "format": "json", "n": limit, "p": 1},
                 headers={
-                    "Referer": "https://music.163.com/",
+                    "Referer": "https://y.qq.com/",
                     "User-Agent": (
                         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
                         "(KHTML, like Gecko) Chrome/126.0 Safari/537.36"
@@ -498,9 +695,65 @@ class MusicLookupClient:
                 },
                 timeout=self._timeout_sec,
             )
+            if resp.status_code in {403, 429}:
+                self._warn_once("QQ音乐", f"QQ音乐返回 HTTP {resp.status_code}，本轮已暂停该源")
+                self._cache[key] = []
+                return []
             resp.raise_for_status()
             payload = resp.json()
         except Exception:
+            self._cache[key] = []
+            return []
+        songs = ((payload.get("data") or {}).get("song") or {}).get("list") or []
+        results: list[SongCandidate] = []
+        for s in songs:
+            if not isinstance(s, dict):
+                continue
+            name = str(s.get("songname") or "").strip()
+            raw_singers = s.get("singer") or []
+            artists = tuple(
+                str(a.get("name") or "").strip()
+                for a in raw_singers
+                if isinstance(a, dict) and str(a.get("name") or "").strip()
+            )
+            if name and artists:
+                results.append(SongCandidate(title=name, artists=artists, source="QQ音乐"))
+        self._cache[key] = results
+        return results
+
+    def search_netease(self, query: str, *, limit: int = 5) -> list[SongCandidate]:
+        q = query.strip()
+        if not q or "网易云" in self._disabled_providers:
+            return []
+        key = ("netease", q.lower())
+        if key in self._cache:
+            return self._cache[key]
+        self._throttle()
+        try:
+            resp = self._client.post(
+                self.NETEASE_URL,
+                data={"s": q, "type": 1, "limit": limit, "offset": 0},
+                headers={
+                    "Referer": "https://music.163.com/",
+                    "Cookie": "appver=1.5.0.75771",
+                    "User-Agent": (
+                        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                        "(KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+                    ),
+                },
+                timeout=self._timeout_sec,
+            )
+            if resp.status_code in {403, 429}:
+                self._warn_once("网易云", f"网易云返回 HTTP {resp.status_code}，本轮已暂停该源")
+                self._cache[key] = []
+                return []
+            resp.raise_for_status()
+            payload = resp.json()
+        except Exception:
+            self._cache[key] = []
+            return []
+        if payload.get("code") == 405:
+            self._warn_once("网易云", "网易云触发限流（code=405），本轮已暂停该源")
             self._cache[key] = []
             return []
         songs = (payload.get("result") or {}).get("songs") or []
@@ -522,7 +775,7 @@ class MusicLookupClient:
 
     def search_itunes(self, query: str, *, limit: int = 5) -> list[SongCandidate]:
         q = query.strip()
-        if not q:
+        if not q or "iTunes" in self._disabled_providers:
             return []
         key = ("itunes", q.lower())
         if key in self._cache:
@@ -540,13 +793,18 @@ class MusicLookupClient:
                     "limit": limit,
                 },
                 headers={
+                    "Accept": "application/json",
                     "User-Agent": (
                         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
                         "(KHTML, like Gecko) Chrome/126.0 Safari/537.36"
-                    )
+                    ),
                 },
                 timeout=self._timeout_sec,
             )
+            if resp.status_code in {403, 429}:
+                self._warn_once("iTunes", f"iTunes 返回 HTTP {resp.status_code}，本轮已暂停该源")
+                self._cache[key] = []
+                return []
             resp.raise_for_status()
             payload = resp.json()
         except Exception:
@@ -574,6 +832,16 @@ def _extract_virtual_singers_from_artists(artists: tuple[str, ...]) -> list[str]
     return found
 
 
+def _artist_match_score(cand: SongCandidate, hint_artist: str) -> float:
+    parts = [p.strip() for p in re.split(r"\s*[&＆/,，]\s*", hint_artist) if p.strip()]
+    targets = [hint_artist, *parts]
+    best = _similarity(cand.artist_display, hint_artist)
+    for t in targets:
+        for a in cand.artists:
+            best = max(best, _similarity(a, t))
+    return best
+
+
 def _score_pair_candidate(
     cand: SongCandidate,
     left: str,
@@ -581,14 +849,13 @@ def _score_pair_candidate(
     wants_special: bool,
 ) -> float:
     penalty = _candidate_penalty(cand.title, wants_special)
-    artist_text = cand.artist_display
     # 方向 1：artist=left, title=right
-    t1 = _similarity(cand.title, right)
-    a1 = max([_similarity(a, left) for a in cand.artists] + [_similarity(artist_text, left)])
+    t1 = _base_title_similarity(cand.title, right)
+    a1 = _artist_match_score(cand, left)
     s1 = (0.55 * t1 + 0.45 * a1 - penalty) if (t1 >= 0.75 and a1 >= 0.70) else 0.0
     # 方向 2：artist=right, title=left（自动纠正写反顺序）
-    t2 = _similarity(cand.title, left)
-    a2 = max([_similarity(a, right) for a in cand.artists] + [_similarity(artist_text, right)])
+    t2 = _base_title_similarity(cand.title, left)
+    a2 = _artist_match_score(cand, right)
     s2 = (0.55 * t2 + 0.45 * a2 - penalty) if (t2 >= 0.75 and a2 >= 0.70) else 0.0
     return max(s1, s2)
 
@@ -601,7 +868,7 @@ def _score_song_only_candidate(
     penalty = _candidate_penalty(cand.title, wants_special)
     if penalty > 0:
         return 0.0
-    sim = _similarity(cand.title, song_hint)
+    sim = _base_title_similarity(cand.title, song_hint)
     if sim < 0.85:
         return 0.0
     # 若候选是虚拟歌姬原曲且标题完全一致，给予微弱优先权重
@@ -638,6 +905,42 @@ def _pick_best_song_only(
             best_score = score
             best = cand
     return best, best_score
+
+
+def _lookup_pair(
+    lookup: MusicLookupClient,
+    left: str,
+    right: str,
+    wants_special: bool,
+) -> SongCandidate | None:
+    clean_l = _restore_apostrophes(left)
+    clean_r = _restore_apostrophes(right)
+    queries = [f"{clean_l} {clean_r}"]
+    base_l = _TRAILING_PARENS_RE.sub("", clean_l).strip()
+    base_r = _TRAILING_PARENS_RE.sub("", clean_r).strip()
+    alt_q = f"{base_l} {base_r}".strip()
+    if alt_q and alt_q.lower() != queries[0].lower():
+        queries.append(alt_q)
+    for fn in (lookup.search_qq, lookup.search_netease, lookup.search_itunes):
+        for q in queries:
+            best, _ = _pick_best_pair(fn(q, limit=5), clean_l, clean_r, wants_special)
+            if best is not None:
+                return best
+    return None
+
+
+def _lookup_song_only(
+    lookup: MusicLookupClient,
+    song_hint: str,
+    wants_special: bool,
+) -> SongCandidate | None:
+    queries = _build_song_queries(song_hint)
+    for fn in (lookup.search_qq, lookup.search_netease, lookup.search_itunes):
+        for q in queries:
+            best, _ = _pick_best_song_only(fn(q, limit=5), song_hint, wants_special)
+            if best is not None:
+                return best
+    return None
 
 
 def resolve_file_tag(
@@ -678,13 +981,17 @@ def resolve_file_tag(
         reason = "虚拟歌姬规则识别"
         if not offline and lookup is not None:
             query = f"{hint.song_hint} {hint.virtual_singers[0]}"
-            cands = lookup.search_netease(query, limit=5)
-            best, score = _pick_best_song_only(cands, hint.song_hint, hint.wants_special_version)
-            if best is not None and score >= 0.85:
-                verified_title = _clean_remote_title_for_vsinger(best.title, hint.song_hint)
-                new_title = verified_title
-                source = "Vsinger+网易云"
-                reason = "虚拟歌姬规则识别并经网易云核对歌名"
+            for fn in (lookup.search_netease, lookup.search_qq):
+                cands = fn(query, limit=5)
+                best, score = _pick_best_song_only(
+                    cands, hint.song_hint, hint.wants_special_version
+                )
+                if best is not None and score >= 0.85:
+                    verified_title = _clean_remote_title_for_vsinger(best.title, hint.song_hint)
+                    new_title = verified_title
+                    source = f"Vsinger+{best.source}"
+                    reason = f"虚拟歌姬规则识别并经{best.source}核对歌名"
+                    break
 
     # 分支 B：流行歌 `A - B`（联网查验方向，纠正写反）
     elif hint.pair is not None:
@@ -699,14 +1006,7 @@ def resolve_file_tag(
                 source="离线",
                 reason="离线模式无法确认“歌名/歌手”顺序，已跳过",
             )
-        query = f"{left} {right}"
-        best, _ = _pick_best_pair(
-            lookup.search_netease(query, limit=5), left, right, hint.wants_special_version
-        )
-        if best is None:
-            best, _ = _pick_best_pair(
-                lookup.search_itunes(query, limit=5), left, right, hint.wants_special_version
-            )
+        best = _lookup_pair(lookup, left, right, hint.wants_special_version)
         if best is None:
             return TagEntry(
                 rel_path=rel_path,
@@ -725,20 +1025,9 @@ def resolve_file_tag(
     # 分支 C：明确 `歌手《歌名》`（联网核对优先，离线/未果回退本地）
     elif hint.artist_hint and hint.song_hint:
         if not offline and lookup is not None:
-            query = f"{hint.song_hint} {hint.artist_hint}"
-            best, _ = _pick_best_pair(
-                lookup.search_netease(query, limit=5),
-                hint.artist_hint,
-                hint.song_hint,
-                hint.wants_special_version,
+            best = _lookup_pair(
+                lookup, hint.artist_hint, hint.song_hint, hint.wants_special_version
             )
-            if best is None:
-                best, _ = _pick_best_pair(
-                    lookup.search_itunes(query, limit=5),
-                    hint.artist_hint,
-                    hint.song_hint,
-                    hint.wants_special_version,
-                )
             if best is not None:
                 new_title = best.title
                 vs_found = _extract_virtual_singers_from_artists(best.artists)
@@ -751,7 +1040,7 @@ def resolve_file_tag(
             source = "本地规则"
             reason = "按本地“歌手《歌名》”规则提取"
 
-    # 分支 D：仅歌名（联网查验为主，支持网易云兜底认出未写歌姬名的虚拟歌姬曲目）
+    # 分支 D：仅歌名（联网查验为主，支持曲库兜底认出未写歌姬名的虚拟歌姬曲目）
     elif hint.song_hint:
         if offline or lookup is None:
             return TagEntry(
@@ -763,17 +1052,7 @@ def resolve_file_tag(
                 source="离线",
                 reason="仅含歌名且处于离线模式，未覆盖",
             )
-        best, _ = _pick_best_song_only(
-            lookup.search_netease(hint.song_hint, limit=5),
-            hint.song_hint,
-            hint.wants_special_version,
-        )
-        if best is None:
-            best, _ = _pick_best_song_only(
-                lookup.search_itunes(hint.song_hint, limit=5),
-                hint.song_hint,
-                hint.wants_special_version,
-            )
+        best = _lookup_song_only(lookup, hint.song_hint, hint.wants_special_version)
         if best is None:
             return TagEntry(
                 rel_path=rel_path,
@@ -921,6 +1200,10 @@ class TagService:
                 )
                 plan.entries.append(entry)
         finally:
+            if lookup is not None and lookup.warnings:
+                plan.warnings.extend(lookup.warnings)
+                for w in lookup.warnings:
+                    _emit(on_progress, "tag", f"联网告警：{w}", level="warning")
             if owns_lookup and lookup is not None:
                 lookup.close()
 

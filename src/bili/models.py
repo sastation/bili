@@ -320,6 +320,7 @@ class TagPlan:
     entries: list[TagEntry] = field(default_factory=list)
     scanned: int = 0
     offline: bool = False
+    warnings: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)

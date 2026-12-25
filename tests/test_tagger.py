@@ -51,22 +51,39 @@ def _make_sample_mp3(dest: Path) -> Path:
 
 
 def _mock_lookup(
-    netease_map: dict[str, list[dict]],
+    netease_map: dict[str, list[dict]] | None = None,
     itunes_map: dict[str, list[dict]] | None = None,
+    qq_map: dict[str, list[dict]] | None = None,
 ) -> MusicLookupClient:
+    from urllib.parse import parse_qs
+
+    qq_data = qq_map or {}
+    ne_data = netease_map or {}
     itunes_data = itunes_map or {}
 
     def _handler(request: httpx.Request) -> httpx.Response:
-        if "music.163.com" in request.url.host:
-            q = request.url.params.get("s", "")
-            songs = netease_map.get(q)
+        if "c.y.qq.com" in request.url.host:
+            q = request.url.params.get("w", "")
+            songs = qq_data.get(q)
             if songs is None:
-                # 兜底按关键词包含匹配
-                for k, v in netease_map.items():
+                for k, v in qq_data.items():
                     if k and k in q:
                         songs = v
                         break
-            return httpx.Response(200, json={"result": {"songs": songs or []}})
+            return httpx.Response(200, json={"data": {"song": {"list": songs or []}}})
+        if "music.163.com" in request.url.host:
+            if request.method == "POST":
+                body = parse_qs(request.content.decode("utf-8"))
+                q = body.get("s", [""])[0]
+            else:
+                q = request.url.params.get("s", "")
+            songs = ne_data.get(q)
+            if songs is None:
+                for k, v in ne_data.items():
+                    if k and k in q:
+                        songs = v
+                        break
+            return httpx.Response(200, json={"code": 200, "result": {"songs": songs or []}})
         if "itunes.apple.com" in request.url.host:
             q = request.url.params.get("term", "")
             results = itunes_data.get(q)
@@ -104,6 +121,106 @@ def test_parse_local_hint_vsinger_and_pop() -> None:
     # 4 位年份不被当作序号截断
     h5 = parse_local_hint("1973 - James Blunt")
     assert h5.pair == ("1973", "James Blunt")
+
+    # 推荐语/感叹句绝不误判为歌手名
+    h6 = parse_local_hint("“一听这首歌就有心痛的感觉”《Love Is Gone》")
+    assert h6.song_hint == "Love Is Gone"
+    assert h6.artist_hint == ""
+
+    h7 = parse_local_hint("1986年发表的热门单曲《Because I Love You 因为我爱你》很经典")
+    assert h7.song_hint == "Because I Love You 因为我爱你"
+    assert h7.artist_hint == ""
+
+    # 书名号内的 歌手&组合-歌名
+    h8 = parse_local_hint("《391&Mangoo-Play》")
+    assert h8.pair == ("391&Mangoo", "Play")
+
+    # 截断未闭合括号与【歌名】推荐语
+    h9 = parse_local_hint("Imagine Dragons&Broiler-Shots (feat. Broiler) [Bro")
+    assert h9.pair == ("Imagine Dragons&Broiler", "Shots (feat. Broiler)")
+
+    h10 = parse_local_hint("【In The Shadow Of The Sun】这是一首直击心灵的歌曲！")
+    assert h10.song_hint == "In The Shadow Of The Sun"
+    assert h10.artist_hint == ""
+
+
+def test_real_classic_pop_variants_and_provider_circuit_breaker() -> None:
+    qq_map = {
+        "Love Is Gone": [
+            {
+                "songname": "Love Is Gone (Acoustic)",
+                "singer": [{"name": "SLANDER"}, {"name": "Dylan Matthew"}],
+            }
+        ],
+        "Because I Love You": [
+            {"songname": "Because I Love You", "singer": [{"name": "Shakin' Stevens"}]}
+        ],
+        "Please Don't Go": [
+            {"songname": "Please Don't Go", "singer": [{"name": "Mike Posner"}]}
+        ],
+    }
+    lookup = _mock_lookup(qq_map=qq_map)
+    try:
+        # 1. 推荐语被过滤，Acoustic 良性后缀匹配成功（即使旧标签被误写成推荐语也能重新修复）
+        e1 = resolve_file_tag(
+            rel_path="audio/“一听这首歌就有心痛的感觉”《Love Is Gone》.mp3",
+            primary_name="“一听这首歌就有心痛的感觉”《Love Is Gone》",
+            current_title="Love Is Gone",
+            current_artist="“一听这首歌就有心痛的感觉”",
+            lookup=lookup,
+        )
+        assert e1.status == "matched"
+        assert e1.new_title == "Love Is Gone (Acoustic)"
+        assert e1.new_artist == "SLANDER / Dylan Matthew"
+        assert e1.source == "QQ音乐"
+
+        # 2. 中英双语书名号通过纯英文变体命中
+        e2 = resolve_file_tag(
+            rel_path="audio/1986年发表的热门单曲《Because I Love You 因为我爱你》很经典.mp3",
+            primary_name="1986年发表的热门单曲《Because I Love You 因为我爱你》很经典",
+            lookup=lookup,
+        )
+        assert e2.status == "matched"
+        assert e2.new_title == "Because I Love You"
+        assert e2.new_artist == "Shakin' Stevens"
+
+        # 3. 缩写连字符 Don-t 自动还原 Don't 后命中
+        e3 = resolve_file_tag(
+            rel_path="audio/《Please Don-t Go》.mp3",
+            primary_name="《Please Don-t Go》",
+            lookup=lookup,
+        )
+        assert e3.status == "matched"
+        assert e3.new_title == "Please Don't Go"
+        assert e3.new_artist == "Mike Posner"
+    finally:
+        lookup.close()
+
+    # 4. 限流/403 自动熔断并写入 warnings，不重复请求
+    calls = {"netease": 0, "itunes": 0}
+
+    def _rate_limited(request: httpx.Request) -> httpx.Response:
+        if "c.y.qq.com" in request.url.host:
+            return httpx.Response(200, json={"data": {"song": {"list": []}}})
+        if "music.163.com" in request.url.host:
+            calls["netease"] += 1
+            return httpx.Response(200, json={"code": 405, "msg": "操作频繁"})
+        if "itunes.apple.com" in request.url.host:
+            calls["itunes"] += 1
+            return httpx.Response(403)
+        return httpx.Response(404)
+
+    cb_client = httpx.Client(transport=httpx.MockTransport(_rate_limited))
+    cb_lookup = MusicLookupClient(client=cb_client, min_interval_sec=0)
+    try:
+        assert cb_lookup.search_netease("a") == []
+        assert cb_lookup.search_netease("b") == []
+        assert cb_lookup.search_itunes("a") == []
+        assert cb_lookup.search_itunes("b") == []
+        assert calls == {"netease": 1, "itunes": 1}
+        assert len(cb_lookup.warnings) == 2
+    finally:
+        cb_lookup.close()
 
 
 def test_resolve_vsinger_rules_and_online_fallback() -> None:

@@ -454,6 +454,8 @@ def cmd_audio_tag(
             f"统计：扫描 {plan.scanned}，待写入 {matched}，"
             f"已一致 {unchanged}，未匹配 {unmatched}"
         )
+        for warn in plan.warnings:
+            console.print(f"[yellow]联网告警：[/yellow]{warn}")
         if apply:
             res = svc.apply_tags(plan, force=force, on_progress=_print_progress)
             console.print(f"[green]写入完成：[/green]成功 {res.updated}，失败 {res.failed}")

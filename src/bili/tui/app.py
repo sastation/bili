@@ -1220,6 +1220,8 @@ class BiliApp(App[None]):
                     f"标签预览完成：扫描 {plan.scanned}，待写入 {matched}，"
                     f"已一致 {unchanged}，未匹配 {unmatched}；核对后点击“确认写入标签”。",
                 )
+                for warn in plan.warnings:
+                    self.log_msg("warning", f"联网告警：{warn}")
 
             self.call_from_thread(_update)
         except BiliError as exc:
