@@ -1,4 +1,4 @@
-"""音频标签智能识别引擎：Vsinger 规则优先 + 网易云/iTunes 联网查验。"""
+"""音频标签智能识别引擎：Vsinger 规则优先 + QQ音乐/网易云/iTunes 联网查验。"""
 
 from __future__ import annotations
 

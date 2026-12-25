@@ -12,7 +12,7 @@
 ## 环境要求与安装
 
 - **`uv`** + **`Python 3.12`**
-- **`ffmpeg`**（用于音频提取、2-pass `loudnorm` 响度均衡与音视频封装）
+- **`ffmpeg`**（用于音频提取、快速响度均衡与音视频封装）
 
 ```bash
 # 安装运行与开发依赖（生成/使用 .venv）
@@ -42,7 +42,7 @@ uv lock --upgrade-package yt-dlp && uv sync
 
 ```bash
 cat ~/.config/bili/config.toml
-# 或在 TUI 菜单中按数字键 8 打开「配置与环境总览」查看当前生效路径与参数
+# 或在 TUI 菜单中按大写键 H（Shift+H）打开「配置与环境总览」查看当前生效路径与参数
 ```
 
 配置文件查找优先级（从高到低）：
@@ -115,7 +115,7 @@ cat ~/.config/bili/config.toml
 | `audio.transcode_workers` | `2` | 本地并发 `ffmpeg` 转码进程数（下载端始终保持单路串行防爬，仅转码端解耦并发；R4S 等多核主机推荐 `2`–`4`，设为 `1` 可退回串行） |
 | `audio.loudnorm_enabled` | `true` | 开启时 `mp3` 与 `m4a` 均启用快速响度均衡（`ebur128` + 线性增益/轻度限幅）；关闭时 `m4a` 走零重编码无损直拷 |
 | `audio.loudnorm_i` / `loudnorm_tp` / `loudnorm_lra` | `-14.0` / `-1.5` / `11.0` | 目标响度（LUFS）与峰值上限（dBTP）；`lra` 保留作配置兼容字段 |
-| `audio.embed_cover` / `embed_metadata` | `true` / `true` | MP3 与 M4A 均自动内嵌封面及标题 / UP 主 / 来源 / BVID 标签 |
+| `audio.embed_cover` / `embed_metadata` | `true` / `true` | 默认写入精简 `ID3v2.3` 标签（歌曲名 + 歌手 + 隐藏 BVID）；`embed_cover` 保留作配置兼容字段 |
 | `danmaku.history_rate_limit_sec` | `1.5` | 历史弹幕单日请求最小间隔（秒），支持中断后断点续抓 |
 | `danmaku.ass.*` | `1920x1080`、`48pt`、`alpha=0.8` | 内存直出 ASS 字体、字号、透明度、时长与显示区域比例 |
 
@@ -168,7 +168,7 @@ uv run bili -c ./config.toml tui
 | `bili fav list` | — | 动态列出登录账号下全部收藏夹 |
 | `bili fav sync <fav>` | `[--dry-run] [--audio-only] [--max-height N] [--danmaku] [--extract-audio]` | 按名称或 ID 增量同步指定收藏夹 |
 | `bili dl <target>` | `[--pages 1-3,5] [--dry-run] [--audio-only] [--max-height N] [--danmaku] [--extract-audio] [--subdir S]` | 下载单视频、多分 P 范围或合集 |
-| `bili audio extract` | `[--dir P] [--fav F] [--missing] [--format mp3\|m4a]` | 从本地视频批量提取音频（自动镜像子目录） |
+| `bili audio extract` | `[--dir P] [--fav F] [--missing] [--format mp3\|m4a]` | 从本地视频批量提取音频（支持传入音频子目录自动反查对应 `video/` 目录并镜像输出） |
 | `bili audio tag` | `[--dir P] [--offline] [--force] [--apply]` | 智能识别歌名与歌手，预览或写入精简 `ID3v2.3` 标签（仅歌名 + 歌手 + 隐藏 BVID） |
 | `bili danmaku fetch <target>` | `[-p/--page N] [--mode current\|history] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [-o/--output P]` | 拉取当前或历史弹幕并直出 `.ass`（零 `.xml`） |
 | `bili lib ls` | `[-k/--keyword K] [-u/--uploader U] [-f/--fav F] [-s/--status S] [--missing-audio] [-n/--limit N]` | 查询本地 SQLite 媒体索引 |
@@ -194,7 +194,7 @@ uv run bili dl BV1xx411c7mD --pages 1-3 --audio-only --subdir 合集
 # 音频提取与标签写入
 uv run bili audio extract --missing
 uv run bili audio extract --fav Ai --format m4a
-uv run bili audio tag                              # 预览歌名/歌手识别结果（Vsinger规则 + 网易云/iTunes）
+uv run bili audio tag                              # 预览歌名/歌手识别结果（Vsinger规则 + QQ音乐/网易云/iTunes）
 uv run bili audio tag --offline                    # 仅按本地规则离线预览
 uv run bili audio tag --apply                      # 确认写入精简 ID3v2.3 标签（保留隐藏 BVID）
 
@@ -288,7 +288,8 @@ src/bili/
 ├── api.py           # B 站 HTTP 客户端（限速、超时、退避重试）
 ├── auth.py          # 扫码登录、0600 凭证、状态自检与兜底模式
 ├── downloader.py    # yt-dlp 封装、格式降级、多分 P 子目录与同名保护
-├── audio.py         # 双路径音频提取、快速响度均衡（ebur128+volume）支持 mp3/m4a、标签与规整
+├── audio.py         # 双路径音频提取、快速响度均衡（ebur128+volume）支持 mp3/m4a 与目录反查镜像
+├── tagger.py        # 音频歌名/歌手智能识别（Vsinger 规则 + QQ音乐/网易云/iTunes）与精简 ID3v2.3 写入
 ├── danmaku.py       # 纯 Python Protobuf 解码、历史断点续抓、内存直出 ASS
 ├── migration.py     # downfav.list 幂等导入、存量对账认领、清单导出与断链路径重连
 ├── cli.py           # Typer + Rich 命令行入口与 TUI 路由

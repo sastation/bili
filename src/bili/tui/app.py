@@ -483,8 +483,8 @@ class BiliApp(App[None]):
                 Select(
                     [
                         ("默认配置", "default"),
-                        ("mp3 (2-pass loudnorm)", "mp3"),
-                        ("m4a (无损)", "m4a"),
+                        ("mp3 (快速响度均衡)", "mp3"),
+                        ("m4a (均衡/无损)", "m4a"),
                     ],
                     value="default",
                     id="audio-format",

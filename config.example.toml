@@ -43,10 +43,6 @@ loudnorm_lra = 11.0                  # 兼容保留字段（快速模式下不�
 embed_cover = true                   # 兼容保留字段（当前默认写入精简 ID3v2.3 标签）
 embed_metadata = true                # 写入精简 ID3v2.3 标签（歌曲名 + 歌手 + 隐藏 BVID）
 
-[audio.rename]
-rules = ["book_title", "brackets"]   # 内置规则顺序：book_title(《》) | brackets(()) | regex
-custom_regex = ""                    # 自定义命名捕获组正则，如 "(?P<name>.*)"
-
 [danmaku]
 history_rate_limit_sec = 1.5         # 历史弹幕单日请求最小间隔（秒）
 history_chunk_months = 1             # 按月索引抓取粒度

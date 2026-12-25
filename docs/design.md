@@ -4,6 +4,21 @@
 
 ---
 
+## 架构演进记录（后续架构调整与模块增删，原文保留供追溯）
+
+- **2026-12-25**：
+  - **模块精简**：彻底删除 `RenameConfig`、`RenameEntry`、`RenamePlan`、`extract_song_name()`、`plan_rename()`、`apply_rename()`、`update_audio_rel_path_by_old()` 及 `bili audio rename` / TUI 重命名控件；旧 `config.toml` 中残留的 `[audio.rename]` 由 TOML 解析层自动忽略。
+  - **音频目录反查与镜像提取**：`AudioService._resolve_extract_source_dir()` 将 `audio/<子目录>` 映射至 `video/<子目录>` 并按相对子目录镜像输出；通过 `MediaDatabase.find_by_video_rel_path()` + 磁盘镜像路径两道去重；`Downloader` 遇到 `"已失效视频"` 且库内存在 `video_rel_path` 时改用 `update_note()` 保留原记录。
+  - **标签联网与 TUI 交互加固**：`TagService` 联网源重构为 QQ 音乐（`c.y.qq.com`）→ 网易云 POST（带 `appver` Cookie）→ iTunes 三级回退并支持按源 HTTP 403/429/405 熔断去重告警；TUI 面板快捷键改为大写 `A`–`H` 并同步 `#sidebar.index`。
+- **2026-12-24**：
+  - **音频引擎性能重构**：`audio.py` 用单遍 `ebur128=peak=sample` 测量 + 线性 `volume`（必要时轻度 `alimiter`）替代 192kHz 重采样的 `2-pass loudnorm`，并统一覆盖 `mp3`（`libmp3lame -compression_level 7`）与 `m4a`；`downloader.py` 新增 `_AudioTranscodePipeline` 解耦单路串行下载与 `audio.transcode_workers` 并发转码，所有 SQLite 写入收口主线程。
+  - **批处理容错隔离**：纯音频格式选流收紧为 `ba/best[acodec!=none]`，单 P/单文件异常隔离记录并汇总至 `errors` 列表，新增 `scripts/bench_audio_pipeline.py` 全链路耗时诊断脚本。
+- **2026-12-23**：
+  - **新增标签引擎 `src/bili/tagger.py`**：实现 Vsinger 规则优先 + 流行歌联网查验的预览/写入闭环，精简写入 ID3v2.3（UTF-16）。
+  - **索引维护与 TUI 体验增强**：`migration.py` 与 `db.py` 增强 `relink` 缺失侧重置与 `delete_if_empty()` 空壳清理；`tui/app.py` 增加 `ConfirmQuitModal` 与 `tui_state.json` 皮肤持久化。
+
+---
+
 ## 1. 设计目标与分层架构
 
 ### 1.1 分层架构总览

@@ -344,7 +344,7 @@ def cmd_audio_extract(
         typer.Option("--format", help="临时覆盖输出格式：mp3 / m4a"),
     ] = None,
 ) -> None:
-    """从本地视频提取音频（默认高质量 MP3 + 2-pass loudnorm，可选无损 m4a）。"""
+    """从本地视频提取音频（支持快速响度均衡；传入音频子目录可自动反查对应 video/ 目录）。"""
     cfg = _load_app_config(ctx)
     try:
         with BiliApiClient(cfg.network) as api, MediaDatabase(cfg.db_path) as db:
