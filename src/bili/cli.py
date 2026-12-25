@@ -36,7 +36,7 @@ app = typer.Typer(
 )
 auth_app = typer.Typer(help="账号认证与登录态管理")
 fav_app = typer.Typer(help="收藏夹列表与增量同步")
-audio_app = typer.Typer(help="音频提取、响度均衡与文件名规整")
+audio_app = typer.Typer(help="音频提取、响度均衡与标签写入")
 danmaku_app = typer.Typer(help="当前/历史弹幕直出 ASS 字幕")
 lib_app = typer.Typer(help="本地 SQLite 索引查询、导出与忽略标记")
 migrate_app = typer.Typer(help="存量迁移与防重复下载工具")
@@ -364,44 +364,6 @@ def cmd_audio_extract(
         f"失败 {result.failed}"
     )
     _print_error_list(result.errors)
-
-
-@audio_app.command("rename")
-def cmd_audio_rename(
-    ctx: typer.Context,
-    target_dir: Annotated[Path | None, typer.Option("--dir", help="指定待规整音频目录")] = None,
-    rule: Annotated[
-        list[str] | None,
-        typer.Option("--rule", help="可多次指定规则：book_title / brackets / regex"),
-    ] = None,
-    custom_regex: Annotated[str, typer.Option("--regex", help="自定义正则（可用 ?P<name>）")] = "",
-    apply: Annotated[bool, typer.Option("--apply", help="确认执行重命名（默认仅预览）")] = False,
-) -> None:
-    """规整音频文件名并同步更新 SQLite 相对路径（默认仅预览）。"""
-    cfg = _load_app_config(ctx)
-    with MediaDatabase(cfg.db_path) as db:
-        svc = AudioService(cfg, db)
-        plan = svc.plan_rename(
-            target_dir=target_dir,
-            rules=tuple(rule) if rule else None,
-            custom_regex=custom_regex or None,
-        )
-        table = Table(title="音频文件名规整预览")
-        table.add_column("状态")
-        table.add_column("原路径")
-        table.add_column("新路径")
-        table.add_column("说明")
-        for entry in plan.entries:
-            table.add_row(entry.status, entry.old_rel_path, entry.new_rel_path, entry.reason)
-        console.print(table)
-        ok_count = sum(1 for e in plan.entries if e.status == "ok")
-        if apply:
-            renamed = svc.apply_rename(plan)
-            console.print(f"[green]已重命名 {renamed} 个文件，并同步更新索引。[/green]")
-        else:
-            console.print(
-                f"[yellow]预览模式未改动磁盘：[/yellow]可重命名 {ok_count} 个，确认后请加 --apply。"
-            )
 
 
 @audio_app.command("tag")

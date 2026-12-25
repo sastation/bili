@@ -1,4 +1,4 @@
-"""音频处理与文件名规整测试（含本机真实 ffmpeg 端到端测试）。"""
+"""音频提取、响度均衡与标签写入测试（含本机真实 ffmpeg 端到端测试）。"""
 
 from __future__ import annotations
 
@@ -15,7 +15,6 @@ from bili.audio import (
     AudioService,
     build_fast_loudness_filter,
     convert_audio_file,
-    extract_song_name,
     parse_ebur128_summary,
     parse_mp3_quality_args,
     write_audio_tags,
@@ -103,19 +102,6 @@ def test_parse_ebur128_summary_and_build_fast_loudness_filter() -> None:
     assert build_fast_loudness_filter(-70.5, -90.0) is None
 
 
-def test_extract_song_name_rules() -> None:
-    assert extract_song_name("【洛天依】《星夜》Official MV") == "星夜"
-    assert extract_song_name("经典合集(P1. 后来)") == "P1. 后来"
-    assert (
-        extract_song_name(
-            "01 - 晴天 - 周杰伦",
-            rules=("regex",),
-            custom_regex=r"^\d+\s*-\s*(?P<name>[^-]+?)\s*-",
-        )
-        == "晴天"
-    )
-
-
 @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="需要 ffmpeg")
 def test_real_ffmpeg_2pass_loudnorm_mp3_and_lossless_m4a_with_tags(tmp_path: Path) -> None:
     src = _make_sample_mp4(tmp_path / "sample.mp4")
@@ -170,7 +156,7 @@ def test_real_ffmpeg_2pass_loudnorm_mp3_and_lossless_m4a_with_tags(tmp_path: Pat
 
 
 @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="需要 ffmpeg")
-def test_audio_service_extract_and_rename_preview_conflict_db_sync(
+def test_audio_service_extract_missing_updates_db(
     app_config: AppConfig, db: MediaDatabase
 ) -> None:
     src = _make_sample_mp4(app_config.video_path / "Ai" / "【合集】《你好》.mp4")
@@ -194,28 +180,7 @@ def test_audio_service_extract_and_rename_preview_conflict_db_sync(
     item = db.get_item("BV1audio0001", 1)
     assert item is not None
     assert item.audio_rel_path == "audio/Ai/【合集】《你好》.m4a"
-
-    # 再放一个会冲突的文件
-    conflict_file = app_config.audio_path / "Ai" / "《再见》A.m4a"
-    conflict_file.write_bytes(b"a")
-    (app_config.audio_path / "Ai" / "再见.m4a").write_bytes(b"existing")
-
-    # 1. 预览不改盘
-    plan = svc.plan_rename(target_dir=app_config.audio_path / "Ai")
-    status_by_old = {e.old_rel_path: e.status for e in plan.entries}
-    assert status_by_old["audio/Ai/【合集】《你好》.m4a"] == "ok"
-    assert status_by_old["audio/Ai/《再见》A.m4a"] == "conflict"
     assert (app_config.audio_path / "Ai" / "【合集】《你好》.m4a").exists()
-
-    # 2. 执行后重命名并同步更新 SQLite 相对路径
-    renamed = svc.apply_rename(plan)
-    assert renamed == 1
-    assert (app_config.audio_path / "Ai" / "你好.m4a").exists()
-    assert conflict_file.exists()  # 冲突项保持不动
-
-    updated = db.get_item("BV1audio0001", 1)
-    assert updated is not None
-    assert updated.audio_rel_path == "audio/Ai/你好.m4a"
 
 
 @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="需要 ffmpeg")

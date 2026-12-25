@@ -72,12 +72,6 @@ class DownloadConfig:
 
 
 @dataclass(slots=True)
-class RenameConfig:
-    rules: tuple[str, ...] = ("book_title", "brackets")
-    custom_regex: str = ""
-
-
-@dataclass(slots=True)
 class AudioConfig:
     output_format: str = "mp3"  # mp3 | m4a
     mp3_quality: str = "vbr2"
@@ -88,7 +82,6 @@ class AudioConfig:
     loudnorm_lra: float = 11.0
     embed_cover: bool = True
     embed_metadata: bool = True
-    rename: RenameConfig = field(default_factory=RenameConfig)
 
 
 @dataclass(slots=True)
@@ -245,7 +238,6 @@ def load_config(explicit_path: str | Path | None = None) -> AppConfig:
     dl_raw = _section(raw, "download")
     video_raw = _section(raw, "download", "video")
     audio_raw = _section(raw, "audio")
-    rename_raw = _section(raw, "audio", "rename")
     dm_raw = _section(raw, "danmaku")
     ass_raw = _section(raw, "danmaku", "ass")
     net_raw = _section(raw, "network")
@@ -297,11 +289,6 @@ def load_config(explicit_path: str | Path | None = None) -> AppConfig:
         ),
         video=video,
     )
-    rules_raw = rename_raw.get("rules", list(d.audio.rename.rules))
-    rename = RenameConfig(
-        rules=tuple(str(r) for r in rules_raw),
-        custom_regex=str(rename_raw.get("custom_regex", "")),
-    )
     audio = AudioConfig(
         output_format=str(audio_raw.get("output_format", d.audio.output_format)).lower(),
         mp3_quality=str(audio_raw.get("mp3_quality", d.audio.mp3_quality)).lower(),
@@ -312,7 +299,6 @@ def load_config(explicit_path: str | Path | None = None) -> AppConfig:
         loudnorm_lra=float(audio_raw.get("loudnorm_lra", d.audio.loudnorm_lra)),
         embed_cover=bool(audio_raw.get("embed_cover", d.audio.embed_cover)),
         embed_metadata=bool(audio_raw.get("embed_metadata", d.audio.embed_metadata)),
-        rename=rename,
     )
     ass = AssConfig(
         width=int(ass_raw.get("width", d.danmaku.ass.width)),
@@ -400,10 +386,6 @@ loudnorm_tp = -1.5                   # 真峰值上限（dBTP）
 loudnorm_lra = 11.0                  # 兼容保留字段（快速模式下不依赖 LRA）
 embed_cover = true                   # 兼容保留字段（当前默认写入精简 ID3v2.3 标签）
 embed_metadata = true                # 写入精简 ID3v2.3 标签（歌曲名 + 歌手 + 隐藏 BVID）
-
-[audio.rename]
-rules = ["book_title", "brackets"]   # 内置规则顺序：book_title(《》) | brackets(()) | regex
-custom_regex = ""                    # 自定义命名捕获组正则，如 "(?P<name>.*)"
 
 [danmaku]
 history_rate_limit_sec = 1.5         # 历史弹幕单日请求最小间隔（秒）

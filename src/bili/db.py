@@ -422,21 +422,6 @@ class MediaDatabase:
             )
             return cur.rowcount > 0
 
-    def update_audio_rel_path_by_old(self, old_rel_path: str, new_rel_path: str) -> int:
-        old_norm = _assert_relative_posix(old_rel_path)
-        new_norm = _assert_relative_posix(new_rel_path)
-        now = utc_now_iso()
-        with self.conn:
-            cur = self.conn.execute(
-                """
-                UPDATE media_items
-                SET audio_rel_path = ?, updated_at = ?
-                WHERE audio_rel_path = ?
-                """,
-                (new_norm, now, old_norm),
-            )
-            return cur.rowcount
-
     def update_ass_path(self, bvid: str, page: int, rel_path: str, mode: str) -> None:
         norm_rel = _assert_relative_posix(rel_path)
         now = utc_now_iso()

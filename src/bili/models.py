@@ -235,25 +235,6 @@ class ClaimPlan:
 
 
 @dataclass(slots=True)
-class RenameEntry:
-    """音频文件名规整单条预览项。"""
-
-    old_rel_path: str
-    new_rel_path: str
-    status: Literal["ok", "conflict", "unchanged"]
-    reason: str = ""
-    bvid: str | None = None
-    page: int | None = None
-
-
-@dataclass(slots=True)
-class RenamePlan:
-    """音频文件名规整完整计划。"""
-
-    entries: list[RenameEntry] = field(default_factory=list)
-
-
-@dataclass(slots=True)
 class RelinkEntry:
     """断链路径重连单条预览项。"""
 

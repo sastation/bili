@@ -116,7 +116,6 @@ cat ~/.config/bili/config.toml
 | `audio.loudnorm_enabled` | `true` | 开启时 `mp3` 与 `m4a` 均启用快速响度均衡（`ebur128` + 线性增益/轻度限幅）；关闭时 `m4a` 走零重编码无损直拷 |
 | `audio.loudnorm_i` / `loudnorm_tp` / `loudnorm_lra` | `-14.0` / `-1.5` / `11.0` | 目标响度（LUFS）与峰值上限（dBTP）；`lra` 保留作配置兼容字段 |
 | `audio.embed_cover` / `embed_metadata` | `true` / `true` | MP3 与 M4A 均自动内嵌封面及标题 / UP 主 / 来源 / BVID 标签 |
-| `audio.rename.rules` / `custom_regex` | `["book_title", "brackets"]` / `""` | 文件名规整规则顺序：`book_title`（`《》`）、`brackets`（`()` / `（）`）、`regex`（`(?P<name>...)`） |
 | `danmaku.history_rate_limit_sec` | `1.5` | 历史弹幕单日请求最小间隔（秒），支持中断后断点续抓 |
 | `danmaku.ass.*` | `1920x1080`、`48pt`、`alpha=0.8` | 内存直出 ASS 字体、字号、透明度、时长与显示区域比例 |
 
@@ -139,7 +138,7 @@ uv run bili -c ./config.toml tui
   1. **账号认证**：查看登录态与大会员、终端二维码扫码登录、手动刷新续期
   2. **收藏夹同步**：拉取收藏夹列表、勾选 `dry-run` / 纯音频 / 联动弹幕与抽音频 / 手动清晰度并执行同步
   3. **单视频/合集下载**：填写 BVID 或 URL、分 P 范围、子目录与下载选项
-  4. **音频提取与规整**：本地批量提取缺失音频、规则预览表格对比原名/新名及冲突检测、智能识别并写入精简 `ID3v2.3` 标签（仅歌名 + 歌手 + 隐藏 BVID，支持离线模式）
+  4. **音频提取与标签**：按音频子目录反查对应 `video/` 目录批量离线提取缺失音频（镜像子目录输出）、智能识别并写入精简 `ID3v2.3` 标签（仅歌名 + 歌手 + 隐藏 BVID，支持离线模式）
   5. **弹幕直出 ASS**：选择当前弹幕或历史弹幕（起止日期、断点续抓），全程零 `.xml`
   6. **本地索引管理**：按关键词 / UP 主 / 收藏夹筛选表格、导出清单、手动标记忽略、预览/确认路径重连
   7. **存量迁移与防重**：一键导入 `downfav.list`、存量目录对账预览表格确认入库
@@ -170,7 +169,6 @@ uv run bili -c ./config.toml tui
 | `bili fav sync <fav>` | `[--dry-run] [--audio-only] [--max-height N] [--danmaku] [--extract-audio]` | 按名称或 ID 增量同步指定收藏夹 |
 | `bili dl <target>` | `[--pages 1-3,5] [--dry-run] [--audio-only] [--max-height N] [--danmaku] [--extract-audio] [--subdir S]` | 下载单视频、多分 P 范围或合集 |
 | `bili audio extract` | `[--dir P] [--fav F] [--missing] [--format mp3\|m4a]` | 从本地视频批量提取音频（自动镜像子目录） |
-| `bili audio rename` | `[--dir P] [--rule R]... [--regex EXPR] [--apply]` | 规整音频文件名并同步 SQLite（默认仅预览） |
 | `bili audio tag` | `[--dir P] [--offline] [--force] [--apply]` | 智能识别歌名与歌手，预览或写入精简 `ID3v2.3` 标签（仅歌名 + 歌手 + 隐藏 BVID） |
 | `bili danmaku fetch <target>` | `[-p/--page N] [--mode current\|history] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [-o/--output P]` | 拉取当前或历史弹幕并直出 `.ass`（零 `.xml`） |
 | `bili lib ls` | `[-k/--keyword K] [-u/--uploader U] [-f/--fav F] [-s/--status S] [--missing-audio] [-n/--limit N]` | 查询本地 SQLite 媒体索引 |
@@ -193,11 +191,9 @@ uv run bili fav sync Ai --dry-run
 uv run bili fav sync Ai --max-height 1080 --danmaku --extract-audio
 uv run bili dl BV1xx411c7mD --pages 1-3 --audio-only --subdir 合集
 
-# 音频提取与文件名规整
+# 音频提取与标签写入
 uv run bili audio extract --missing
 uv run bili audio extract --fav Ai --format m4a
-uv run bili audio rename                           # 默认仅预览与冲突检测
-uv run bili audio rename --rule book_title --apply # 确认执行并同步 SQLite 相对路径
 uv run bili audio tag                              # 预览歌名/歌手识别结果（Vsinger规则 + 网易云/iTunes）
 uv run bili audio tag --offline                    # 仅按本地规则离线预览
 uv run bili audio tag --apply                      # 确认写入精简 ID3v2.3 标签（保留隐藏 BVID）

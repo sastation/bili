@@ -38,14 +38,14 @@ from bili.migration import (
     plan_claim_existing,
     plan_relink_paths,
 )
-from bili.models import BiliError, ClaimPlan, ProgressEvent, RelinkPlan, RenamePlan, TagPlan
+from bili.models import BiliError, ClaimPlan, ProgressEvent, RelinkPlan, TagPlan
 from bili.tui.context import AppContext
 
 MENU_ITEMS: list[tuple[str, str]] = [
     ("panel-auth", "A. 账号认证"),
     ("panel-fav", "B. 收藏夹同步"),
     ("panel-dl", "C. 单视频/合集下载"),
-    ("panel-audio", "D. 音频提取与规整"),
+    ("panel-audio", "D. 音频提取与标签"),
     ("panel-danmaku", "E. 弹幕直出 ASS"),
     ("panel-lib", "F. 本地索引管理"),
     ("panel-migrate", "G. 存量迁移与防重"),
@@ -60,8 +60,6 @@ ASYNC_BUTTON_IDS: tuple[str, ...] = (
     "btn-fav-sync",
     "btn-dl-run",
     "btn-audio-extract",
-    "btn-audio-rename-preview",
-    "btn-audio-rename-apply",
     "btn-audio-tag-preview",
     "btn-audio-tag-apply",
     "btn-dm-fetch",
@@ -296,7 +294,6 @@ class BiliApp(App[None]):
     def __init__(self, context: AppContext) -> None:
         super().__init__()
         self.ctx = context
-        self._last_rename_plan: RenamePlan | None = None
         self._last_tag_plan: TagPlan | None = None
         self._last_claim_plan: ClaimPlan | None = None
         self._last_relink_plan: RelinkPlan | None = None
@@ -365,8 +362,8 @@ class BiliApp(App[None]):
 
     def _init_tables(self) -> None:
         self.query_one("#fav-table", DataTable).add_columns("ID", "收藏夹名称", "视频数")
-        self.query_one("#audio-rename-table", DataTable).add_columns(
-            "状态", "原路径", "新路径", "说明"
+        self.query_one("#audio-tag-table", DataTable).add_columns(
+            "状态", "文件", "当前标签", "识别歌名", "识别歌手", "来源/说明"
         )
         self.query_one("#lib-table", DataTable).add_columns(
             "BVID", "P", "视频状态", "音频状态", "弹幕", "UP 主", "标题"
@@ -470,7 +467,7 @@ class BiliApp(App[None]):
 
     def _build_audio_panel(self) -> Vertical:
         return Vertical(
-            Static("音频提取与文件名规整", classes="panel-title"),
+            Static("音频提取与标签管理", classes="panel-title"),
             Horizontal(
                 Label("目录(可选):", classes="form-label"),
                 Input(
@@ -495,27 +492,16 @@ class BiliApp(App[None]):
                 classes="form-row",
             ),
             Horizontal(
-                Label("自定义正则:", classes="form-label"),
-                Input(
-                    placeholder="可选，支持 (?P<name>...)",
-                    id="audio-regex",
-                    classes="form-input",
-                ),
-                classes="form-row",
-            ),
-            Horizontal(
                 Checkbox("标签仅本地不联网 (--offline)", value=False, id="audio-tag-offline"),
                 classes="chk-row",
             ),
             Horizontal(
                 Button("提取缺失音频", id="btn-audio-extract", variant="primary"),
-                Button("预览重命名", id="btn-audio-rename-preview"),
-                Button("确认执行重命名", id="btn-audio-rename-apply", variant="warning"),
                 Button("预览音频标签", id="btn-audio-tag-preview", variant="primary"),
                 Button("确认写入标签", id="btn-audio-tag-apply", variant="warning"),
                 classes="btn-row",
             ),
-            DataTable(id="audio-rename-table"),
+            DataTable(id="audio-tag-table"),
             id="panel-audio",
         )
 
@@ -821,14 +807,6 @@ class BiliApp(App[None]):
             fmt_val = str(self.query_one("#audio-format", Select).value)
             if self._begin_task("批量提取音频", expand_log=True):
                 self._worker_audio_extract(target_dir, fmt_val)
-        elif bid == "btn-audio-rename-preview":
-            dir_raw = self.query_one("#audio-dir", Input).value.strip()
-            regex_raw = self.query_one("#audio-regex", Input).value.strip()
-            if self._begin_task("预览音频重命名"):
-                self._worker_audio_rename_preview(dir_raw, regex_raw)
-        elif bid == "btn-audio-rename-apply":
-            if self._begin_task("执行音频重命名"):
-                self._worker_audio_rename_apply()
         elif bid == "btn-audio-tag-preview":
             dir_raw = self.query_one("#audio-dir", Input).value.strip()
             offline = self.query_one("#audio-tag-offline", Checkbox).value
@@ -1162,52 +1140,6 @@ class BiliApp(App[None]):
             self.call_from_thread(self._end_task, task_name)
 
     @work(thread=True)
-    def _worker_audio_rename_preview(self, dir_raw: str, regex_raw: str) -> None:
-        task_name = "预览音频重命名"
-        try:
-            target_dir = self._resolve_audio_dir(dir_raw)
-            plan = self.ctx.audio.plan_rename(
-                target_dir=target_dir,
-                custom_regex=regex_raw or None,
-            )
-            self._last_rename_plan = plan
-
-            def _update() -> None:
-                tbl = self.query_one("#audio-rename-table", DataTable)
-                tbl.clear(columns=True)
-                tbl.add_columns("状态", "原路径", "新路径", "说明")
-                for e in plan.entries:
-                    tbl.add_row(e.status, e.old_rel_path, e.new_rel_path, e.reason)
-                ok = sum(1 for e in plan.entries if e.status == "ok")
-                self.log_msg(
-                    "info",
-                    f"重命名预览完成：可重命名 {ok} 项，请核对后点击“确认执行重命名”。",
-                )
-
-            self.call_from_thread(_update)
-        except BiliError as exc:
-            self.call_from_thread(self.log_msg, "error", f"重命名预览失败：{exc}")
-        finally:
-            self.call_from_thread(self._end_task, task_name)
-
-    @work(thread=True)
-    def _worker_audio_rename_apply(self) -> None:
-        task_name = "执行音频重命名"
-        try:
-            if not self._last_rename_plan:
-                self.call_from_thread(self.log_msg, "warning", "请先点击“预览重命名”。")
-                return
-            renamed = self.ctx.audio.apply_rename(self._last_rename_plan)
-            self._last_rename_plan = None
-            self.call_from_thread(
-                self.log_msg, "success", f"已重命名 {renamed} 个文件并同步 SQLite。"
-            )
-        except BiliError as exc:
-            self.call_from_thread(self.log_msg, "error", f"重命名执行失败：{exc}")
-        finally:
-            self.call_from_thread(self._end_task, task_name)
-
-    @work(thread=True)
     def _worker_audio_tag_preview(self, dir_raw: str, offline: bool) -> None:
         task_name = "预览音频标签"
         try:
@@ -1220,7 +1152,7 @@ class BiliApp(App[None]):
             self._last_tag_plan = plan
 
             def _update() -> None:
-                tbl = self.query_one("#audio-rename-table", DataTable)
+                tbl = self.query_one("#audio-tag-table", DataTable)
                 tbl.clear(columns=True)
                 tbl.add_columns("状态", "文件", "当前标签", "识别歌名", "识别歌手", "来源/说明")
                 for e in plan.entries:

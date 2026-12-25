@@ -111,6 +111,7 @@ def test_invalid_config_raises(tmp_path: Path) -> None:
     ok_mp.write_text(
         "[download]\nmultipart_subdir_above = 1\n"
         "[audio]\ntranscode_workers = 4\n"
+        '[audio.rename]\nrules = ["book_title"]\n'
         '[tui]\ntheme = "nord"\n',
         encoding="utf-8",
     )

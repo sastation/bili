@@ -29,8 +29,6 @@ from bili.models import (
     MediaItem,
     ProgressCallback,
     ProgressEvent,
-    RenameEntry,
-    RenamePlan,
     VideoDetail,
 )
 
@@ -39,9 +37,6 @@ EBUR128_SUMMARY_RE = re.compile(
     r".*?Sample peak:.*?Peak:\s*([+-]?\d+(?:\.\d+)?)\s*dBFS",
     re.DOTALL,
 )
-BOOK_TITLE_RE = re.compile(r"《([^《》]+)》")
-BRACKETS_RE = re.compile(r"[（(]([^（）()]+)[)）]")
-AUDIO_EXTS = {".mp3", ".m4a", ".aac", ".flac", ".opus"}
 VIDEO_EXTS = {".mp4", ".mkv", ".flv", ".webm"}
 
 
@@ -371,37 +366,6 @@ def read_audio_bvid(audio_path: Path) -> str | None:
     return None
 
 
-def extract_song_name(
-    stem: str,
-    *,
-    rules: tuple[str, ...] = ("book_title", "brackets"),
-    custom_regex: str = "",
-) -> str | None:
-    """按配置规则依次尝试从文件名提取歌名。"""
-    for rule in rules:
-        if rule == "book_title":
-            match = BOOK_TITLE_RE.search(stem)
-            if match:
-                return sanitize_filename(match.group(1))
-        elif rule == "brackets":
-            matches = BRACKETS_RE.findall(stem)
-            if matches:
-                # 优先选择非纯数字/标签的括号内容
-                for candidate in matches:
-                    cleaned = candidate.strip()
-                    if cleaned:
-                        return sanitize_filename(cleaned)
-        elif rule == "regex" and custom_regex:
-            match = re.search(custom_regex, stem)
-            if match:
-                value = match.groupdict().get("name") or (
-                    match.group(1) if match.groups() else match.group(0)
-                )
-                if value and value.strip():
-                    return sanitize_filename(value)
-    return None
-
-
 @dataclass(slots=True)
 class AudioTranscodeJob:
     """线程安全的纯文件转码与写标签任务描述（不包含 SQLite 连接）。"""
@@ -422,7 +386,7 @@ class AudioTranscodeJob:
 
 
 class AudioService:
-    """整合音频双路径提取、标签封面写入、批量处理与可预览文件名规整。"""
+    """整合音频双路径提取、响度均衡与精简标签写入。"""
 
     def __init__(
         self,
@@ -844,88 +808,3 @@ class AudioService:
                     result.errors.append(f"{err_key}: {exc}")
                     _emit(on_progress, "audio", f"提取失败 {err_key}：{exc}", level="error")
         return result
-
-    def plan_rename(
-        self,
-        *,
-        target_dir: Path | None = None,
-        rules: tuple[str, ...] | None = None,
-        custom_regex: str | None = None,
-    ) -> RenamePlan:
-        """生成音频文件名规整预览计划（检测磁盘与批内冲突，不修改文件）。"""
-        scan = (target_dir or self.config.audio_path).expanduser()
-        use_rules = rules if rules is not None else self.config.audio.rename.rules
-        use_regex = (
-            custom_regex if custom_regex is not None else self.config.audio.rename.custom_regex
-        )
-
-        plan = RenamePlan()
-        if not scan.exists():
-            return plan
-
-        files = sorted(
-            p for p in scan.rglob("*") if p.is_file() and p.suffix.lower() in AUDIO_EXTS
-        )
-        claimed_targets: set[Path] = set()
-        for fp in files:
-            old_rel = self.config.to_rel_path(fp)
-            linked = self.db.find_by_audio_rel_path(old_rel)
-            bvid = linked.bvid if linked else None
-            page = linked.page if linked else None
-
-            new_stem = extract_song_name(fp.stem, rules=use_rules, custom_regex=use_regex)
-            if not new_stem or new_stem == fp.stem:
-                plan.entries.append(
-                    RenameEntry(
-                        old_rel_path=old_rel,
-                        new_rel_path=old_rel,
-                        status="unchanged",
-                        reason="未匹配规则或名称无变化",
-                        bvid=bvid,
-                        page=page,
-                    )
-                )
-                continue
-
-            new_fp = fp.with_name(f"{new_stem}{fp.suffix}")
-            new_rel = self.config.to_rel_path(new_fp)
-            if new_fp.exists() or new_fp in claimed_targets:
-                plan.entries.append(
-                    RenameEntry(
-                        old_rel_path=old_rel,
-                        new_rel_path=new_rel,
-                        status="conflict",
-                        reason="目标文件名已存在或与其他项冲突",
-                        bvid=bvid,
-                        page=page,
-                    )
-                )
-                continue
-
-            claimed_targets.add(new_fp)
-            plan.entries.append(
-                RenameEntry(
-                    old_rel_path=old_rel,
-                    new_rel_path=new_rel,
-                    status="ok",
-                    reason="可重命名",
-                    bvid=bvid,
-                    page=page,
-                )
-            )
-        return plan
-
-    def apply_rename(self, plan: RenamePlan) -> int:
-        """执行预览计划中的无冲突项，并同步更新 SQLite 中 audio_rel_path。"""
-        renamed = 0
-        for entry in plan.entries:
-            if entry.status != "ok":
-                continue
-            old_abs = self.config.resolve_rel_path(entry.old_rel_path)
-            new_abs = self.config.resolve_rel_path(entry.new_rel_path)
-            if not old_abs.exists() or new_abs.exists():
-                continue
-            old_abs.rename(new_abs)
-            self.db.update_audio_rel_path_by_old(entry.old_rel_path, entry.new_rel_path)
-            renamed += 1
-        return renamed
